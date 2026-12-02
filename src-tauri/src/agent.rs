@@ -90,7 +90,8 @@ impl Assembler {
     /// Feed one parsed SSE chunk; returns text deltas to show.
     pub fn feed(&mut self, v: &Value) -> Vec<Delta> {
         let mut out = vec![];
-        if let Some(u) = v.get("usage") {
+        // Groq sends streaming usage under `x_groq.usage`
+        if let Some(u) = v.get("usage").filter(|u| u.is_object()).or_else(|| v.get("x_groq").and_then(|x| x.get("usage"))) {
             if let Some(x) = u.get("completion_tokens").and_then(|x| x.as_u64()) {
                 self.completion_tokens = Some(x);
             }
@@ -833,6 +834,17 @@ mod tests {
         assert_eq!(a.completion_tokens, Some(42));
         assert_eq!((a.prompt_tokens, a.prompt_n, a.cache_n), (Some(900), Some(100), Some(800)));
         assert_eq!(a.server_tok_s, Some(30.5));
+    }
+
+    #[test]
+    fn reads_groq_usage() {
+        let mut a = Assembler::default();
+        a.feed(&json!({"choices":[{"delta":{},"finish_reason":"stop"}],"x_groq":{"usage":{"prompt_tokens":1200,"completion_tokens":80}}}));
+        assert_eq!((a.prompt_tokens, a.completion_tokens), (Some(1200), Some(80)));
+        // a null `usage` doesn't hide it
+        let mut b = Assembler::default();
+        b.feed(&json!({"usage":null,"choices":[],"x_groq":{"usage":{"prompt_tokens":5,"completion_tokens":6}}}));
+        assert_eq!(b.completion_tokens, Some(6));
     }
 
     #[test]

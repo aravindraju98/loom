@@ -36,6 +36,8 @@ pub struct Remote {
     pub base: String,
     pub model: String,
     pub key: String,
+    /// context window reported by the provider (0 = unknown)
+    pub ctx: u32,
 }
 
 /// Where the chat client sends requests: base URL, model name, optional bearer key.
@@ -183,7 +185,7 @@ impl Engine {
     /// Port + served model name of the ready engine, for the chat client.
     pub async fn endpoint(&self) -> Option<Endpoint> {
         if let Some(r) = self.remote.lk().clone() {
-            return Some(Endpoint { base: r.base, model: r.model, key: r.key, local: false, engine: "remote".into(), ctx: 0 });
+            return Some(Endpoint { base: r.base, model: r.model, key: r.key, local: false, engine: "remote".into(), ctx: r.ctx });
         }
         if *self.state.lk() != "ready" {
             return None;
@@ -337,6 +339,48 @@ pub fn llama_args(m: &models::ModelEntry, s: &store::Settings, ctx: u32, port: u
 }
 
 /// List model ids from a remote OpenAI-compatible endpoint (also serves as a connection test).
+/// Context window from the provider's model info, where it is reported:
+/// Groq (`context_window`), OpenRouter (`context_length`), vLLM/llama.cpp (`max_model_len`, `meta.n_ctx_train`).
+pub fn context_from_model_info(m: &serde_json::Value) -> Option<u32> {
+    ["context_window", "context_length", "max_model_len", "max_context_length"]
+        .iter()
+        .find_map(|k| m.get(*k).and_then(|v| v.as_u64()))
+        .or_else(|| m["meta"]["n_ctx_train"].as_u64())
+        .or_else(|| m["top_provider"]["context_length"].as_u64())
+        .filter(|n| *n >= 512)
+        .map(|n| n.min(u32::MAX as u64) as u32)
+}
+
+async fn remote_context_window(base: &str, key: &str, model: &str) -> Option<u32> {
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(8)).build().ok()?;
+    let get = |url: String| {
+        let mut rq = client.get(url);
+        if !key.is_empty() {
+            rq = rq.bearer_auth(key);
+        }
+        rq
+    };
+    // one model (Groq, OpenAI) …
+    if let Ok(r) = get(format!("{base}/v1/models/{model}")).send().await {
+        if r.status().is_success() {
+            if let Ok(v) = r.json::<serde_json::Value>().await {
+                if let Some(n) = context_from_model_info(&v) {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    // … or find it in the list (OpenRouter, vLLM)
+    let v: serde_json::Value = get(format!("{base}/v1/models")).send().await.ok()?.json().await.ok()?;
+    v["data"].as_array()?.iter().find(|m| m["id"].as_str() == Some(model)).and_then(context_from_model_info)
+}
+
+/// Models that can't chat (speech, transcription, moderation, embeddings) are left out of the picker.
+pub fn is_chat_model_id(id: &str) -> bool {
+    let l = id.to_ascii_lowercase();
+    !["whisper", "tts", "playai", "-guard", "guard-", "embed", "moderation", "dall-e", "transcribe", "orpheus"].iter().any(|x| l.contains(x))
+}
+
 #[tauri::command]
 pub async fn provider_models(base_url: String, api_key: String) -> Result<Vec<String>, String> {
     let url = format!("{}/v1/models", norm_base(&base_url));
@@ -350,7 +394,16 @@ pub async fn provider_models(base_url: String, api_key: String) -> Result<Vec<St
         return Err(format!("{url} returned {}", r.status()));
     }
     let v: serde_json::Value = r.json().await.map_err(|e| format!("not an OpenAI-style /v1/models response: {e}"))?;
-    let mut ids: Vec<String> = v["data"].as_array().map(|a| a.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect()).unwrap_or_default();
+    let mut ids: Vec<String> = v["data"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter(|m| m["active"].as_bool() != Some(false))
+                .filter_map(|m| m["id"].as_str().map(String::from))
+                .filter(|id| is_chat_model_id(id))
+                .collect()
+        })
+        .unwrap_or_default();
     ids.sort();
     Ok(ids)
 }
@@ -392,8 +445,14 @@ pub async fn engine_load(
             return Err("pick a model name for this endpoint first".into());
         }
         eng.stop(None).await;
-        *eng.remote.lk() =
-            Some(Remote { id: p.id.clone(), name: p.name.clone(), base: norm_base(&p.base_url), model: p.model.trim().to_string(), key: p.api_key.clone() });
+        let base = norm_base(&p.base_url);
+        let model = p.model.trim().to_string();
+        // knowing the window lets the agent trim old tool output before the provider rejects the request
+        let ctx = remote_context_window(&base, &p.api_key, &model).await.unwrap_or(0);
+        if ctx > 0 {
+            crate::log::info("engine", &format!("{model}: context window {ctx} tokens"));
+        }
+        *eng.remote.lk() = Some(Remote { id: p.id.clone(), name: p.name.clone(), base, model, key: p.api_key.clone(), ctx });
         eng.set_state(&app, "ready", "");
         return Ok(());
     }
@@ -527,6 +586,21 @@ pub async fn engine_load(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_model_info_and_filters() {
+        use serde_json::json;
+        assert_eq!(context_from_model_info(&json!({"id":"llama-3.3-70b-versatile","context_window":131072})), Some(131072));
+        assert_eq!(context_from_model_info(&json!({"id":"x","context_length":32768})), Some(32768));
+        assert_eq!(context_from_model_info(&json!({"id":"x","meta":{"n_ctx_train":8192}})), Some(8192));
+        assert_eq!(context_from_model_info(&json!({"id":"gpt-4o"})), None);
+        assert_eq!(norm_base("https://api.groq.com/openai/v1"), "https://api.groq.com/openai");
+        assert!(is_chat_model_id("llama-3.3-70b-versatile"));
+        assert!(is_chat_model_id("openai/gpt-oss-120b"));
+        assert!(!is_chat_model_id("whisper-large-v3-turbo"));
+        assert!(!is_chat_model_id("meta-llama/llama-guard-4-12b"));
+        assert!(!is_chat_model_id("playai-tts"));
+    }
 
     #[test]
     fn base_and_args_helpers() {

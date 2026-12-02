@@ -112,9 +112,19 @@ export function ServerPanel() {
 
 /* ---------------- Remote OpenAI-compatible endpoints (shown in the Models tab) ---------------- */
 
-const PRESETS: { name: string; base_url: string }[] = [
-  { name: "OpenAI", base_url: "https://api.openai.com/v1" },
-  { name: "OpenRouter", base_url: "https://openrouter.ai/api/v1" },
+interface Preset {
+  name: string;
+  base_url: string;
+  /** where to create an API key, for hosted services */
+  key_url?: string;
+  /** a good default model to start with */
+  model?: string;
+}
+
+const PRESETS: Preset[] = [
+  { name: "Groq", base_url: "https://api.groq.com/openai/v1", key_url: "https://console.groq.com/keys", model: "llama-3.3-70b-versatile" },
+  { name: "OpenAI", base_url: "https://api.openai.com/v1", key_url: "https://platform.openai.com/api-keys", model: "gpt-4o-mini" },
+  { name: "OpenRouter", base_url: "https://openrouter.ai/api/v1", key_url: "https://openrouter.ai/keys" },
   { name: "LM Studio (another PC)", base_url: "http://192.168.1.10:1234/v1" },
   { name: "Ollama", base_url: "http://127.0.0.1:11434/v1" },
 ];
@@ -125,6 +135,8 @@ export function RemoteEndpoints() {
   const [ids, setIds] = useState<string[]>([]);
   const [msg, setMsg] = useState("");
   const st = engine.value;
+  const host = (u: string) => u.trim().replace(/^https?:\/\//, "").split("/")[0].toLowerCase();
+  const preset = edit ? PRESETS.find((p) => p.key_url && host(p.base_url) === host(edit.base_url)) : undefined;
 
   const persist = async (providers: Provider[]) => {
     await saveSettings({ providers });
@@ -178,7 +190,13 @@ export function RemoteEndpoints() {
         <div class="model">
           <div class="row">
             {PRESETS.map((p) => (
-              <button key={p.name} class="chip" onClick={() => setEdit({ ...edit, name: edit.name || p.name, base_url: p.base_url })}>{p.name}</button>
+              <button
+                key={p.name}
+                class={`chip ${edit.base_url === p.base_url ? "on" : ""}`}
+                onClick={() => setEdit({ ...edit, name: edit.name || p.name, base_url: p.base_url, model: edit.model || p.model || "" })}
+              >
+                {p.name}
+              </button>
             ))}
           </div>
           <label>Name
@@ -188,8 +206,13 @@ export function RemoteEndpoints() {
             <input placeholder="https://api.openai.com/v1" value={edit.base_url} onInput={(e) => setEdit({ ...edit, base_url: (e.target as HTMLInputElement).value })} />
           </label>
           <label>API key
-            <input type="password" placeholder="sk-…  (blank for none)" value={edit.api_key} onInput={(e) => setEdit({ ...edit, api_key: (e.target as HTMLInputElement).value })} />
+            <input type="password" placeholder={preset?.key_url ? "required" : "sk-…  (blank for none)"} value={edit.api_key} onInput={(e) => setEdit({ ...edit, api_key: (e.target as HTMLInputElement).value })} />
           </label>
+          {preset?.key_url && (
+            <div class="hint">
+              {preset.name} needs an API key: <a href={preset.key_url}>get one here</a>, paste it above, then press "Test / fetch models".
+            </div>
+          )}
           <label>Model
             <input list="remote-models" placeholder="gpt-4o-mini" value={edit.model} onInput={(e) => setEdit({ ...edit, model: (e.target as HTMLInputElement).value })} />
             <datalist id="remote-models">{ids.map((i) => <option value={i} />)}</datalist>
