@@ -338,7 +338,8 @@ button.sb-item:hover:not(:disabled) { background: var(--surface-3); color: var(-
 .ftab.on::after { content: ""; position: absolute; left: 0; right: 0; top: 0; height: 2px; background: var(--accent); }
 .ftab.preview .ftab-name { font-style: italic; }
 .ftab-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ftab-agent { width: 6px; height: 6px; border-radius: 50%; background: var(--ok); flex: none; }
+.ftab-agent { flex: none; font-size: 9px; font-weight: 700; line-height: 1; padding: 2px 4px; border-radius: 3px; color: var(--ok); background: var(--ok-soft); }
+.ftab-agent::before { content: "AI"; }
 .ftab-x { width: 22px; height: 22px; min-height: 0; padding: 0; border: 0; background: transparent; color: var(--text-3); position: relative; }
 .ftab-x .dot { display: none; width: 8px; height: 8px; border-radius: 50%; background: var(--text-2); }
 .ftab-x .x { font-size: 16px; line-height: 1; visibility: hidden; }
@@ -411,7 +412,7 @@ kbd { font-family: var(--font); font-size: var(--fs-xs); padding: 1px 5px; borde
 .settings-back { justify-content: flex-start; border: 0; background: transparent; color: var(--text-2); font-weight: 400; min-height: 28px; margin-bottom: 8px; }
 .settings-back:hover:not(:disabled) { background: var(--surface-3); color: var(--text); }
 .settings-nav-title { font-size: var(--fs-xs); font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--text-3); padding: 6px 10px; }
-.settings-link { justify-content: flex-start; gap: 10px; border: 0; background: transparent; color: var(--text-2); font-weight: 400; min-height: 32px; padding: 4px 10px; }
+.settings-link { justify-content: flex-start; text-align: left; gap: 10px; border: 0; background: transparent; color: var(--text-2); font-weight: 400; min-height: 32px; padding: 4px 10px; }
 .settings-link:hover:not(:disabled) { background: var(--surface-3); color: var(--text); }
 .settings-link.on { background: var(--accent-soft); color: var(--text); font-weight: 500; }
 .count-badge { min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px; background: var(--bad); color: #fff; font-size: var(--fs-xs); display: inline-grid; place-items: center; }

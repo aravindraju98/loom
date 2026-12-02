@@ -68,10 +68,10 @@ export function AgentSettings() {
         <textarea rows={3} placeholder={"D:\\models"} {...listField("model_dirs")} />
       </label>
       <label>llama-server.exe
-        <input value={s.llama_server} placeholder="C:\\llama.cpp\\llama-server.exe" onInput={(e) => set("llama_server", (e.target as HTMLInputElement).value)} />
+        <input value={s.llama_server} placeholder={"C:\\llama.cpp\\llama-server.exe"} onInput={(e) => set("llama_server", (e.target as HTMLInputElement).value)} />
       </label>
       <label>PolyStrata folder (optional)
-        <input value={s.polystrata_dir} placeholder="D:\\PolyStrata" onInput={(e) => set("polystrata_dir", (e.target as HTMLInputElement).value)} />
+        <input value={s.polystrata_dir} placeholder={"D:\\PolyStrata"} onInput={(e) => set("polystrata_dir", (e.target as HTMLInputElement).value)} />
       </label>
 
       <div class="section-title">Agent</div>

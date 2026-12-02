@@ -129,10 +129,10 @@ export function FileIcon({ name, size = 16 }: { name: string; size?: number }) {
       </svg>
     );
   }
-  const fs = k.label.length >= 3 ? 5.6 : k.label.length === 2 ? 7 : 9;
+  const fs = k.label.length >= 3 ? 6.4 : k.label.length === 2 ? 8.6 : 11;
   return (
     <svg class="ficon" width={size} height={size} viewBox="0 0 16 16" aria-hidden="true">
-      <text x="8" y="11.2" text-anchor="middle" font-size={fs} font-weight="700" font-family="var(--font)" fill={k.color} letter-spacing="-0.2">
+      <text x="8" y={k.label.length >= 3 ? 10.8 : 11.6} text-anchor="middle" font-size={fs} font-weight="700" font-family="var(--font)" fill={k.color} letter-spacing="-0.2">
         {k.label}
       </text>
     </svg>

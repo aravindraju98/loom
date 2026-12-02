@@ -150,6 +150,11 @@ function CodeView({ path }: { path: string }) {
       entry = { state: makeState(path, text, meta.readonly, agentBase, lang.current, save), rev: meta.rev, agentBase };
       states.set(path, entry);
     }
+    // the container is re-created while a file loads ("Opening…"): a view left in the old one is invisible
+    if (view.current && view.current.dom.parentElement !== host.current) {
+      view.current.destroy();
+      view.current = null;
+    }
     if (!view.current) view.current = new EditorView({ state: entry.state, parent: host.current });
     else view.current.setState(entry.state);
     const kind = fileKind(baseName(path));
@@ -229,7 +234,7 @@ function TabBar() {
           >
             <FileIcon name={baseName(tb.path)} size={14} />
             <span class="ftab-name">{labels.get(tb.path)}</span>
-            {m?.agent && <span class="ftab-agent" title="Agent changes to review" />}
+            {m?.agent && <span class="ftab-agent" title="Agent changes to review" aria-label="Agent changes to review" />}
             <button class={`ftab-x ${isDirty ? "dirty" : ""}`} aria-label={`Close ${baseName(tb.path)}`} onClick={(e) => { e.stopPropagation(); close(tb.path); }}>
               <span class="dot" aria-hidden="true" />
               <span class="x" aria-hidden="true">×</span>
