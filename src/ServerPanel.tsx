@@ -133,6 +133,8 @@ export function RemoteEndpoints() {
   const list = settings.value?.providers ?? [];
   const [edit, setEdit] = useState<Provider | null>(null);
   const [ids, setIds] = useState<string[]>([]);
+  /** typing a model name instead of picking from the fetched list */
+  const [custom, setCustom] = useState(false);
   const [msg, setMsg] = useState("");
   const st = engine.value;
   const host = (u: string) => u.trim().replace(/^https?:\/\//, "").split("/")[0].toLowerCase();
@@ -145,6 +147,7 @@ export function RemoteEndpoints() {
     if (!edit) return;
     const p = { ...edit, name: edit.name.trim() || "Endpoint", base_url: edit.base_url.trim() };
     if (!p.base_url) return setMsg("Enter a base URL.");
+    if (!p.model.trim()) return setMsg("Choose a model (press Test / fetch models to list them).");
     await persist(list.some((x) => x.id === p.id) ? list.map((x) => (x.id === p.id ? p : x)) : [...list, p]);
     setEdit(null);
     setMsg("");
@@ -155,8 +158,18 @@ export function RemoteEndpoints() {
     try {
       const m = await api.providerModels(edit.base_url, edit.api_key);
       setIds(m);
-      setMsg(`Connected. ${m.length} model${m.length === 1 ? "" : "s"} available.`);
-      if (!edit.model && m.length) setEdit({ ...edit, model: m[0] });
+      setCustom(false);
+      if (m.length === 0) {
+        setMsg("Connected, but the server listed no chat models. Type a model name instead.");
+        setCustom(true);
+      } else if (edit.model && !m.includes(edit.model)) {
+        // e.g. a preset's default model the provider has since retired
+        setMsg(`Connected. ${m.length} models available; "${edit.model}" isn't one of them, so choose one from the Model list.`);
+        setEdit({ ...edit, model: "" });
+      } else {
+        setMsg(`Connected. ${m.length} model${m.length === 1 ? "" : "s"} available.`);
+        if (!edit.model) setEdit({ ...edit, model: m[0] });
+      }
     } catch (e) {
       setIds([]);
       setMsg(String(e));
@@ -173,7 +186,7 @@ export function RemoteEndpoints() {
             <div class="model-title">{p.name}</div>
             <div class="model-meta ellipsis" title={p.base_url}>{p.base_url} · {p.model || "no model chosen"}</div>
             <div class="row">
-              <button onClick={() => { setEdit({ ...p }); setIds([]); setMsg(""); }}>Edit</button>
+              <button onClick={() => { setEdit({ ...p }); setIds([]); setCustom(false); setMsg(""); }}>Edit</button>
               <button class="danger" onClick={() => void persist(list.filter((x) => x.id !== p.id))}>Delete</button>
               <span class="spacer" />
               {active ? (
@@ -193,7 +206,12 @@ export function RemoteEndpoints() {
               <button
                 key={p.name}
                 class={`chip ${edit.base_url === p.base_url ? "on" : ""}`}
-                onClick={() => setEdit({ ...edit, name: edit.name || p.name, base_url: p.base_url, model: edit.model || p.model || "" })}
+                onClick={() => {
+                  // a different provider: its models are unknown until fetched again
+                  const switching = edit.base_url !== p.base_url;
+                  setEdit({ ...edit, name: switching ? p.name : edit.name || p.name, base_url: p.base_url, model: switching ? p.model ?? "" : edit.model || p.model || "" });
+                  if (switching) { setIds([]); setCustom(false); setMsg(""); }
+                }}
               >
                 {p.name}
               </button>
@@ -203,7 +221,7 @@ export function RemoteEndpoints() {
             <input value={edit.name} onInput={(e) => setEdit({ ...edit, name: (e.target as HTMLInputElement).value })} />
           </label>
           <label>Base URL
-            <input placeholder="https://api.openai.com/v1" value={edit.base_url} onInput={(e) => setEdit({ ...edit, base_url: (e.target as HTMLInputElement).value })} />
+            <input placeholder="https://api.openai.com/v1" value={edit.base_url} onInput={(e) => { setEdit({ ...edit, base_url: (e.target as HTMLInputElement).value }); setIds([]); setCustom(false); }} />
           </label>
           <label>API key
             <input type="password" placeholder={preset?.key_url ? "required" : "sk-…  (blank for none)"} value={edit.api_key} onInput={(e) => setEdit({ ...edit, api_key: (e.target as HTMLInputElement).value })} />
@@ -214,9 +232,24 @@ export function RemoteEndpoints() {
             </div>
           )}
           <label>Model
-            <input list="remote-models" placeholder="gpt-4o-mini" value={edit.model} onInput={(e) => setEdit({ ...edit, model: (e.target as HTMLInputElement).value })} />
-            <datalist id="remote-models">{ids.map((i) => <option value={i} />)}</datalist>
+            {ids.length > 0 && !custom ? (
+              <select
+                value={ids.includes(edit.model) ? edit.model : ""}
+                onChange={(e) => {
+                  const v = (e.target as HTMLSelectElement).value;
+                  if (v === "\u0000other") setCustom(true);
+                  else setEdit({ ...edit, model: v });
+                }}
+              >
+                {!ids.includes(edit.model) && <option value="" disabled>Choose a model…</option>}
+                {ids.map((i) => <option key={i} value={i}>{i}</option>)}
+                <option value={"\u0000other"}>Other (type a name)…</option>
+              </select>
+            ) : (
+              <input placeholder="gpt-4o-mini" value={edit.model} onInput={(e) => setEdit({ ...edit, model: (e.target as HTMLInputElement).value })} />
+            )}
           </label>
+          {ids.length > 0 && custom && <button class="chip-btn" onClick={() => setCustom(false)}>Pick from the {ids.length} available models</button>}
           {msg && <div class={msg.startsWith("Connected") ? "hint" : "error small"}>{msg}</div>}
           <div class="row">
             <button onClick={() => void fetchModels()}>Test / fetch models</button>
@@ -227,7 +260,7 @@ export function RemoteEndpoints() {
           <div class="hint">The key is stored in Windows Credential Manager on this PC.</div>
         </div>
       ) : (
-        <button class="wide" onClick={() => { setEdit({ id: crypto.randomUUID().replace(/-/g, "").slice(0, 12), name: "", base_url: "", api_key: "", model: "" }); setIds([]); setMsg(""); }}>
+        <button class="wide" onClick={() => { setEdit({ id: crypto.randomUUID().replace(/-/g, "").slice(0, 12), name: "", base_url: "", api_key: "", model: "" }); setIds([]); setCustom(false); setMsg(""); }}>
           + Add endpoint
         </button>
       )}

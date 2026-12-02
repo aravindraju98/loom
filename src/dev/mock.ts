@@ -233,6 +233,7 @@ export function installMock() {
         case "trace_list": return [run.summary, { ...run.summary, run_id: "r0", started: now - 7.2e6, ms: 4200, turns: 1, tool_calls: 0, reason: "error", error: "context_overflow: the conversation no longer fits", prompt_tokens: 0, cached_tokens: 0 }];
         case "trace_get": return run;
         case "eval_list": return evalScenarios;
+        case "provider_models": return ["deepseek-r1-distill-llama-70b", "gemma2-9b-it", "llama-3.1-8b-instant", "moonshotai/kimi-k2-instruct", "openai/gpt-oss-120b", "qwen/qwen3-32b"];
         case "hf_browse": return [
           { id: "unsloth/Qwen3.6-35B-A3B-GGUF", downloads: 2_480_000, likes: 1450, pipeline: "image-text-to-text", updated: new Date(now - 3 * 8.64e7).toISOString() },
           { id: "bartowski/gemma-4-26B-A4B-it-GGUF", downloads: 912_000, likes: 610, pipeline: "image-text-to-text", updated: new Date(now - 9 * 8.64e7).toISOString() },
