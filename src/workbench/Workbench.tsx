@@ -1,6 +1,9 @@
-import { useEffect, useRef } from "preact/hooks";
-import { onFsChanged } from "../api";
+import { useEffect, useRef, useState } from "preact/hooks";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { api, onFsChanged } from "../api";
 import { Icon } from "../icons";
+import { LoadDialogHost } from "../LoadDialog";
+import { confirmDialog } from "../ui/Confirm";
 import {
   agentTouched, busy, contextUse, engine, lastUsage, openSettings, runStatus, settings, settingsOpen, unseenErrors,
 } from "../state";
@@ -9,8 +12,12 @@ import { EditorArea } from "./Editor";
 import { Explorer } from "./Explorer";
 import { FileIcon } from "./fileIcons";
 import { SettingsPage } from "./SettingsPage";
-import { active, dirty, layout, onDiskChange, reviewAgentChange, setLayout, tabs, watchAgentChanges } from "./state";
+import { active, dirty, layout, onDiskChange, openFile, openWorkspace, reviewAgentChange, setLayout, tabs, watchAgentChanges } from "./state";
+import { planOpenRequest } from "../state";
 import { baseName } from "./tabs";
+import { togglePalette } from "../commands";
+import { CommandPalette } from "../ui/CommandPalette";
+import { SetupCard, SetupDialog } from "../SetupGuide";
 
 /** Drag handle between two columns. `side` = which column it resizes. */
 function Splitter({ side }: { side: "explorer" | "chat" }) {
@@ -63,9 +70,10 @@ function Welcome() {
   return (
     <div class="welcome">
       <div class="welcome-inner">
+        <SetupCard />
         <h2>{ws ? ws.split("\\").filter(Boolean).pop() : "No folder open"}</h2>
         <p class="hint">
-          {ws ? "Pick a file in the explorer, or ask the agent in the chat. Its edits open here as diffs you can keep or revert." : "Open a folder from the explorer to start."}
+          {ws ? "Pick a file in the explorer, or ask the agent in the chat. Its edits open here as diffs you can keep or revert." : "Open a folder (Ctrl+O) to start."}
         </p>
         {touched.length > 0 && (
           <>
@@ -84,6 +92,9 @@ function Welcome() {
         )}
         <div class="section-title">Shortcuts</div>
         <dl class="keys">
+          <dt><kbd>Ctrl</kbd>+<kbd>P</kbd></dt><dd>Go to file</dd>
+          <dt><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd></dt><dd>Commands</dd>
+          <dt><kbd>Ctrl</kbd>+<kbd>O</kbd></dt><dd>Open folder</dd>
           <dt><kbd>Ctrl</kbd>+<kbd>S</kbd></dt><dd>Save</dd>
           <dt><kbd>Ctrl</kbd>+<kbd>F</kbd></dt><dd>Find in file</dd>
           <dt><kbd>Ctrl</kbd>+<kbd>B</kbd></dt><dd>Toggle explorer</dd>
@@ -121,16 +132,114 @@ function StatusBar() {
   );
 }
 
+const folderName = (p: string) => p.split(/[\\/]/).filter(Boolean).pop() ?? p;
+
+/** Workspace name in the title bar: Open folder…, recent folders, reveal. */
+function WorkspaceMenu() {
+  const [open, setOpen] = useState(false);
+  const btn = useRef<HTMLButtonElement>(null);
+  const ws = (settings.value?.workspace ?? "").replace(/[\\/]+$/, "");
+  const recent = (settings.value?.recent_workspaces ?? []).filter((p) => p.toLowerCase().replace(/[\\/]+$/, "") !== ws.toLowerCase());
+  useEffect(() => {
+    if (!open) return;
+    const close = (e: Event) => {
+      if (e instanceof KeyboardEvent && e.key !== "Escape") return;
+      if (e instanceof MouseEvent && (e.target as HTMLElement).closest(".ws-menu, .ws-btn")) return;
+      setOpen(false);
+    };
+    window.addEventListener("mousedown", close);
+    window.addEventListener("keydown", close);
+    return () => {
+      window.removeEventListener("mousedown", close);
+      window.removeEventListener("keydown", close);
+    };
+  }, [open]);
+  const r = btn.current?.getBoundingClientRect();
+  const run = (f: () => unknown) => () => {
+    setOpen(false);
+    void f();
+  };
+  return (
+    <>
+      <button ref={btn} class="ws-btn" title={ws || "Open a folder"} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <Icon name="folder" size={14} />
+        <span class="ellipsis">{ws ? folderName(ws) : "Open folder"}</span>
+        <Icon name="chevron" size={12} />
+      </button>
+      {open && (
+        <div class="ctx-menu ws-menu" role="menu" style={{ left: `${r?.left ?? 0}px`, top: `${(r?.bottom ?? 34) + 4}px` }}>
+          <button role="menuitem" class="menu-item" onClick={run(() => openWorkspace())}>
+            <Icon name="folderOpen" size={14} /><span class="ellipsis">Open folder…</span><kbd>Ctrl+O</kbd>
+          </button>
+          {ws && (
+            <button role="menuitem" class="menu-item" onClick={run(() => api.fsReveal(ws))}>
+              <Icon name="eye" size={14} /><span class="ellipsis">Show in File Explorer</span>
+            </button>
+          )}
+          {recent.length > 0 && <div class="menu-sep" />}
+          {recent.map((p) => (
+            <button key={p} role="menuitem" class="menu-item" title={p} onClick={run(() => openWorkspace(p))}>
+              <Icon name="folder" size={14} />
+              <span class="ellipsis">{folderName(p)} <span class="menu-path">{p}</span></span>
+            </button>
+          ))}
+        </div>
+      )}
+    </>
+  );
+}
+
+/** Minimize / maximize / close (the native title bar is off). */
+function WindowControls() {
+  const [max, setMax] = useState(false);
+  useEffect(() => {
+    let un: (() => void) | undefined;
+    try {
+      const w = getCurrentWindow();
+      const sync = () => void w.isMaximized().then((m) => setMax(!!m)).catch(() => {});
+      sync();
+      void w.onResized(sync).then((f) => (un = f)).catch(() => {});
+    } catch {
+      /* not running in Tauri */
+    }
+    return () => un?.();
+  }, []);
+  const call = (f: (w: ReturnType<typeof getCurrentWindow>) => Promise<unknown>) => () => {
+    try {
+      void f(getCurrentWindow()).catch(() => {});
+    } catch {
+      /* not running in Tauri */
+    }
+  };
+  const close = async () => {
+    const n = dirty.value.size;
+    if (n && !(await confirmDialog({ title: "Unsaved changes", body: `${n} file${n === 1 ? " has" : "s have"} unsaved changes. Close Harness anyway?`, confirm: "Close without saving", danger: true }))) return;
+    call((w) => w.close())();
+  };
+  return (
+    <div class="win-ctrls">
+      <button class="win-btn" title="Minimize" aria-label="Minimize" onClick={call((w) => w.minimize())}><Icon name="minimize" size={14} /></button>
+      <button class="win-btn" title={max ? "Restore" : "Maximize"} aria-label={max ? "Restore" : "Maximize"} onClick={call((w) => w.toggleMaximize())}>
+        <Icon name={max ? "restore" : "maximize"} size={13} />
+      </button>
+      <button class="win-btn close" title="Close" aria-label="Close" onClick={() => void close()}><Icon name="x" size={15} /></button>
+    </div>
+  );
+}
+
 function TitleBar() {
   const L = layout.value;
   const p = active.value;
   const ws = settings.value?.workspace ?? "";
   const rel = p && ws && p.toLowerCase().startsWith(ws.toLowerCase()) ? p.slice(ws.length).replace(/^[\\/]/, "") : p;
+  // data-tauri-drag-region only works on the element clicked, so it is set on the bar and its non-button parts;
+  // double-clicking them maximizes, as on a native title bar
   return (
-    <header class="titlebar">
-      <div class="brand">Harness</div>
-      <span class="title-path ellipsis">{ws ? ws.split("\\").filter(Boolean).pop() : ""}{rel ? ` › ${rel.replace(/\\/g, " › ")}` : ""}</span>
-      <span class="spacer" />
+    <header class="titlebar" data-tauri-drag-region>
+      <div class="brand" data-tauri-drag-region>Harness</div>
+      <WorkspaceMenu />
+      <span class="title-path ellipsis" data-tauri-drag-region>{rel ? rel.replace(/\\/g, " › ") : ""}</span>
+      <span class="spacer" data-tauri-drag-region />
       <button class={`icon-btn sm ${L.explorerOpen ? "on" : ""}`} title="Toggle explorer (Ctrl+B)" aria-label="Toggle explorer" aria-pressed={L.explorerOpen} onClick={() => setLayout({ explorerOpen: !L.explorerOpen })}>
         <Icon name="sidebar" size={15} />
       </button>
@@ -140,19 +249,40 @@ function TitleBar() {
       <button class={`icon-btn sm ${settingsOpen.value ? "on" : ""}`} title="Settings (Ctrl+,)" aria-label="Settings" onClick={() => (settingsOpen.value ? (settingsOpen.value = false) : openSettings())}>
         <Icon name="settings" size={15} />
       </button>
+      <WindowControls />
     </header>
   );
 }
 
 export function Workbench() {
   const L = layout.value;
+  // the model saved a plan: show it in the editor
+  const planPath = planOpenRequest.value;
+  useEffect(() => {
+    if (!planPath) return;
+    planOpenRequest.value = null;
+    void openFile(planPath, true);
+  }, [planPath]);
   useEffect(() => {
     const stop = watchAgentChanges();
     const un = onFsChanged((paths) => void onDiskChange(paths));
+    let chordK = 0; // time of a Ctrl+K, for Ctrl+K Ctrl+O
     const onKey = (e: KeyboardEvent) => {
       if (!(e.ctrlKey || e.metaKey)) return;
+      // pressing Ctrl again fires a keydown for Ctrl itself: it must not end a Ctrl+K chord that is waiting for its key
+      if (e.key === "Control" || e.key === "Meta" || e.key === "Shift" || e.key === "Alt") return;
       const key = e.key.toLowerCase();
-      if (key === "b") setLayout({ explorerOpen: !layout.value.explorerOpen });
+      if (key === "k" && !e.shiftKey) {
+        chordK = Date.now();
+        e.preventDefault();
+        return;
+      }
+      const chord = Date.now() - chordK < 1500;
+      chordK = 0;
+      if (key === "o" && !e.shiftKey) void openWorkspace();
+      else if (chord) return;
+      else if (key === "p" && !e.altKey) togglePalette(e.shiftKey);
+      else if (key === "b") setLayout({ explorerOpen: !layout.value.explorerOpen });
       else if (key === "j") setLayout({ chatOpen: !layout.value.chatOpen });
       else if (key === ",") settingsOpen.value ? (settingsOpen.value = false) : openSettings();
       else if (key === "l") {
@@ -200,6 +330,9 @@ export function Workbench() {
         )}
       </div>
       <StatusBar />
+      <LoadDialogHost />
+      <CommandPalette />
+      <SetupDialog />
     </div>
   );
 }

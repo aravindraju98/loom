@@ -47,6 +47,30 @@ describe("chat helpers", () => {
     expect(md).toContain("`edit_file` a.ts (+2 −1)");
   });
 
+  it("exports what each step did and why it failed", () => {
+    const c: Chat = {
+      id: "c", title: "T", updated: 0,
+      messages: [
+        { role: "user", content: "build it" },
+        { role: "assistant", content: "", tool_calls: [
+          { id: "1", type: "function", function: { name: "run_shell", arguments: JSON.stringify({ command: "python app\_dbg.py\n" }) } },
+          { id: "2", type: "function", function: { name: "edit_file", arguments: JSON.stringify({ path: "a.py" }) } },
+          { id: "3", type: "function", function: { name: "run_shell", arguments: JSON.stringify({ command: "npm run build", background: true }) } },
+        ] },
+        { role: "tool", tool_call_id: "1", content: "status 503", ui: { ok: true } },
+        { role: "tool", tool_call_id: "2", content: "old_string not found exactly.\nClosest…", ui: { ok: false } },
+        { role: "tool", tool_call_id: "3", content: "Started background task bg-1", ui: { ok: true } },
+        { role: "user", content: "[Background task bg-1]\nbg-1 finished after 5s with exit code 0: `npm run build`\n\nLast output:\nok", ui: { nudge: true, notice: "bg" } },
+      ],
+    };
+    const md = chatMarkdown(c);
+    expect(md).toContain("> `run_shell` python app\_dbg.py");
+    expect(md).toContain("> `edit_file` a.py — failed: old_string not found exactly.");
+    expect(md).toContain("> `run_shell` npm run build (background)");
+    expect(md).toContain("> _App note: bg-1 finished after 5s with exit code 0: 'npm run build'_".replace(/'/g, "`"));
+    expect(md.match(/## You/g)?.length).toBe(1);
+  });
+
   it("turns backend errors into actionable text", () => {
     expect(friendlyError("context_overflow: Start a new chat.")).toBe("Start a new chat.");
     expect(friendlyError("could not reach the engine: refused")).toMatch(/not responding/);

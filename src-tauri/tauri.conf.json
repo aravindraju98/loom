@@ -11,7 +11,8 @@
   },
   "app": {
     "windows": [
-      { "label": "main", "title": "Harness", "width": 1360, "height": 860, "minWidth": 900, "minHeight": 600,
+      { "label": "main", "title": "Harness", "width": 1360, "height": 860, "minWidth": 900, "minHeight": 600, "decorations": false,
+        "transparent": true,
         "additionalBrowserArgs": "--disable-features=msWebOOUI,msPmeUI" }
     ],
     "security": {

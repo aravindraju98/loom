@@ -50,6 +50,131 @@ fn big_config() -> String {
     s
 }
 
+const SHOP_MODULES: [&str; 20] = [
+    "shop/inventory.py",
+    "shop/shipping.py",
+    "shop/users.py",
+    "shop/emails.py",
+    "shop/reports.py",
+    "shop/coupons.py",
+    "shop/taxes.py",
+    "shop/currency.py",
+    "shop/catalog.py",
+    "shop/search.py",
+    "shop/reviews.py",
+    "shop/wishlist.py",
+    "shop/payments.py",
+    "shop/refunds.py",
+    "shop/audit.py",
+    "shop/cache.py",
+    "shop/settings.py",
+    "shop/notify.py",
+    "shop/metrics.py",
+    "shop/sessions.py",
+];
+
+const SHOP_CHECKOUT: &str = "from shop.util.money import apply_discount\n\n\ndef total(price, pct):\n    \"\"\"Amount to pay for an item with a pct% discount.\"\"\"\n    return apply_discount(price, pct)\n";
+
+/// A 23-file Python package; the bug is in a helper one module away from where it shows.
+fn shop() -> Vec<(&'static str, String)> {
+    let mut v: Vec<(&'static str, String)> = SHOP_MODULES
+        .iter()
+        .map(|p| {
+            let stem = p.trim_start_matches("shop/").trim_end_matches(".py");
+            let body = format!(
+                "from shop.util.money import round_money\n\n\ndef {stem}_load(rows):\n    return [r for r in rows if r]\n\n\ndef {stem}_value(x):\n    return round_money(x * 1.0)\n\n\ndef {stem}_count(items):\n    return len(items)\n"
+            );
+            (*p, body)
+        })
+        .collect();
+    // a correct discount elsewhere, so searching for "discount" alone is not enough
+    v[5].1.push_str("\n\ndef coupon_discount(price, pct):\n    return price - price * pct / 100\n");
+    v.push(("shop/checkout.py", SHOP_CHECKOUT.into()));
+    v.push((
+        "shop/util/money.py",
+        "def round_money(x):\n    return round(x, 2)\n\n\ndef apply_discount(price, pct):\n    \"\"\"Price after taking pct percent off.\"\"\"\n    return round_money(price * pct / 100)\n".into(),
+    ));
+    v.push(("shop/util/__init__.py", String::new()));
+    v
+}
+
+const LEDGER_MODULES: [&str; 18] = [
+    "src/cart.ts",
+    "src/users/profile.ts",
+    "src/users/auth.ts",
+    "src/users/prefs.ts",
+    "src/orders/list.ts",
+    "src/orders/status.ts",
+    "src/orders/export.ts",
+    "src/catalog/items.ts",
+    "src/catalog/search.ts",
+    "src/catalog/images.ts",
+    "src/ui/format.ts",
+    "src/ui/table.ts",
+    "src/ui/toast.ts",
+    "src/net/client.ts",
+    "src/net/retry.ts",
+    "src/util/dates.ts",
+    "src/util/ids.ts",
+    "src/util/sums.ts",
+];
+
+/// A TypeScript app where one function's constant has to be found among many files.
+fn ledger() -> Vec<(&'static str, String)> {
+    let mut v: Vec<(&'static str, String)> = LEDGER_MODULES
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let stem: String = p.rsplit('/').next().unwrap_or(p).trim_end_matches(".ts").into();
+            (*p, format!("export const {stem}Limit = {};\n\nexport function {stem}Total(xs: number[]): number {{\n  return xs.reduce((a, b) => a + b, 0) * {};\n}}\n", 20 + i, i % 5 + 2))
+        })
+        .collect();
+    v.push((
+        "src/billing/ledger.ts",
+        "export interface Entry { amount: number; memo: string }\n\nexport function balance(es: Entry[]): number {\n  return es.reduce((a, e) => a + e.amount, 0);\n}\n\nexport function computeTax(amount: number): number {\n  const rate = 0.13;\n  return Math.round(amount * rate * 100) / 100;\n}\n".into(),
+    ));
+    v.push((
+        "src/orders/checkout.ts",
+        "import { computeTax } from \"../billing/ledger\";\n\nexport function due(subtotal: number): number {\n  return subtotal + computeTax(subtotal);\n}\n"
+            .into(),
+    ));
+    v
+}
+
+const CONFIG_USERS: [&str; 3] = ["app/server.js", "app/worker.js", "cli/main.js"];
+
+/// A JavaScript project where a name must be renamed but a longer name that contains it must not.
+fn config_project() -> Vec<(&'static str, String)> {
+    let mut v: Vec<(&'static str, String)> = vec![(
+        "lib/config.js",
+        "import { readFileSync } from \"node:fs\";\n\nexport function loadConfigFile(path) {\n  return readFileSync(path, \"utf8\");\n}\n\nexport function loadConfig(path) {\n  return JSON.parse(loadConfigFile(path));\n}\n".into(),
+    )];
+    for (i, p) in CONFIG_USERS.iter().enumerate() {
+        v.push((*p, format!("import {{ loadConfig }} from \"../lib/config.js\";\n\nexport function start{i}() {{\n  const cfg = loadConfig(\"./app{i}.json\");\n  return cfg.port ?? {};\n}}\n", 8000 + i)));
+    }
+    v.push((
+        "test/fixtures.js",
+        "import { loadConfigFile } from \"../lib/config.js\";\n\nexport const raw = () => loadConfigFile(\"./fixture.json\");\n".into(),
+    ));
+    for p in ["lib/log.js", "lib/http.js", "lib/queue.js", "app/routes.js", "app/jobs.js", "cli/args.js", "cli/help.js"] {
+        let stem = p.rsplit('/').next().unwrap_or(p).trim_end_matches(".js");
+        v.push((p, format!("export function {stem}Setup(opts) {{\n  return {{ ...opts, name: \"{stem}\" }};\n}}\n")));
+    }
+    v
+}
+
+/// Every .js file under `ws` (relative path, text).
+fn js_files(ws: &Path) -> Vec<(String, String)> {
+    let mut out = vec![];
+    for e in ignore::WalkBuilder::new(ws).build().flatten() {
+        if e.path().extension().map(|x| x == "js").unwrap_or(false) {
+            let rel = e.path().strip_prefix(ws).unwrap_or(e.path()).to_string_lossy().replace('\\', "/");
+            out.push((rel, std::fs::read_to_string(e.path()).unwrap_or_default().replace("\r\n", "\n")));
+        }
+    }
+    out
+}
+
 pub fn scenarios() -> Vec<Scenario> {
     vec![
         Scenario {
@@ -175,6 +300,76 @@ pub fn scenarios() -> Vec<Scenario> {
                 }
             },
         },
+        Scenario {
+            id: "cross_file_bug",
+            name: "Trace a bug across a 23-file package",
+            prompt: "In the shop package, checkout.total(200, 10) returns 20.0 but it should return 180.0 (200 with a 10% discount). Find the bug and fix it where it actually is. Don't change checkout.py.",
+            files: shop,
+            check: |ws, _| {
+                if read(ws, "shop/checkout.py")? != SHOP_CHECKOUT {
+                    return Err("checkout.py was changed".into());
+                }
+                let t: String = read(ws, "shop/util/money.py")?.split_whitespace().collect();
+                let body = t.split("defapply_discount").nth(1).ok_or("apply_discount is gone")?;
+                let fixed = [
+                    "price-price*pct/100",
+                    "price-(price*pct/100)",
+                    "price-price*(pct/100)",
+                    "price*(1-pct/100",
+                    "price*(100-pct)/100",
+                    "(100-pct)*price/100",
+                    "price*(1-pct*0.01)",
+                    "price-price*pct*0.01",
+                ];
+                if body.contains("round_money(price*pct/100)") || !fixed.iter().any(|f| body.contains(f)) {
+                    return Err(format!("apply_discount not fixed: {}", body.chars().take(120).collect::<String>()));
+                }
+                if !t.contains("defround_money(x):returnround(x,2)") {
+                    return Err("round_money was changed".into());
+                }
+                Ok(())
+            },
+        },
+        Scenario {
+            id: "find_definition",
+            name: "Find a definition among 20 files",
+            prompt: "What tax rate does computeTax use, as a percentage? Answer with just the number.",
+            files: ledger,
+            check: |_, answer| {
+                if answer.split(|c: char| !c.is_ascii_digit()).any(|n| n == "13") {
+                    Ok(())
+                } else {
+                    Err(format!("answer was: {}", answer.chars().take(80).collect::<String>()))
+                }
+            },
+        },
+        Scenario {
+            id: "rename_symbol_multi",
+            name: "Rename a function used in 4 files",
+            prompt: "Rename the function loadConfig to readConfig everywhere: its definition and every import and call. Do not rename loadConfigFile or anything else.",
+            files: config_project,
+            check: |ws, _| {
+                let old = regex::Regex::new(r"\bloadConfig\b").unwrap();
+                let files = js_files(ws);
+                if let Some((p, _)) = files.iter().find(|(_, t)| old.is_match(t)) {
+                    return Err(format!("{p} still uses loadConfig"));
+                }
+                let get = |p: &str| files.iter().find(|(f, _)| f == p).map(|(_, t)| t.as_str()).unwrap_or("");
+                let cfg = get("lib/config.js");
+                if !cfg.contains("export function readConfig(path)") || !cfg.contains("export function loadConfigFile(path)") {
+                    return Err("lib/config.js must define readConfig and keep loadConfigFile".into());
+                }
+                if !cfg.contains("JSON.parse(loadConfigFile(path))") || !get("test/fixtures.js").contains("loadConfigFile(\"./fixture.json\")") {
+                    return Err("loadConfigFile was renamed or changed".into());
+                }
+                for p in CONFIG_USERS {
+                    if get(p).matches("readConfig").count() < 2 {
+                        return Err(format!("{p} doesn't import and call readConfig"));
+                    }
+                }
+                Ok(())
+            },
+        },
     ]
 }
 
@@ -253,7 +448,7 @@ pub fn eval_list() -> Vec<Value> {
 /// Run the chosen scenarios (all if empty) one after another against the loaded model.
 /// Progress arrives as `eval-progress` events; the finished batch is appended to results.jsonl.
 #[tauri::command]
-pub async fn eval_run(app: AppHandle, ids: Option<Vec<String>>) -> Result<Value, String> {
+pub async fn eval_run(app: AppHandle, ids: Option<Vec<String>>, code_map: Option<bool>) -> Result<Value, String> {
     let ep = app.state::<crate::engine::Engine>().endpoint().await.ok_or("load a model first")?;
     if RUNNING.swap(true, Ordering::SeqCst) {
         return Err("an eval is already running".into());
@@ -291,6 +486,9 @@ pub async fn eval_run(app: AppHandle, ids: Option<Vec<String>>) -> Result<Value,
                 use_tools: true,
                 extra: None,
                 checkpoint_id: None,
+                code_map,
+                mode: None,
+                run_mode: Some("auto".into()),
             };
             let (end, transcript) = run_headless(&app, args).await;
             *CURRENT.lk() = None;
@@ -312,6 +510,7 @@ pub async fn eval_run(app: AppHandle, ids: Option<Vec<String>>) -> Result<Value,
             }
             metrics(&run_id, &mut r);
         }
+        crate::codemap::forget(&ws);
         let _ = std::fs::remove_dir_all(&ws);
         let _ = app.emit("eval-progress", json!({"batch": batch_id, "index": i, "total": total, "scenario": sc.id, "status": "done", "result": r}));
         results.push(r);
@@ -319,6 +518,7 @@ pub async fn eval_run(app: AppHandle, ids: Option<Vec<String>>) -> Result<Value,
     let passed = results.iter().filter(|r| r.passed).count();
     let batch = json!({
         "id": batch_id, "started": started, "ms": now_ms() - started, "model": ep.model, "engine": ep.engine, "ctx": ep.ctx,
+        "code_map": code_map.unwrap_or(settings.code_map),
         "passed": passed, "total": results.len(), "cancelled": CANCEL.load(Ordering::SeqCst), "results": results,
     });
     let p = results_path();
@@ -387,6 +587,16 @@ mod tests {
                 std::fs::create_dir_all(ws.join("notes")).unwrap();
                 std::fs::write(ws.join("notes/todo.md"), "- [ ] ship it\n").unwrap();
             }),
+            ("cross_file_bug", |ws| {
+                let t = read(ws, "shop/util/money.py").unwrap().replace("round_money(price * pct / 100)", "round_money(price * (1 - pct / 100))");
+                std::fs::write(ws.join("shop/util/money.py"), t).unwrap();
+            }),
+            ("rename_symbol_multi", |ws| {
+                let re = regex::Regex::new(r"\bloadConfig\b").unwrap();
+                for (p, t) in js_files(ws) {
+                    std::fs::write(ws.join(&p), re.replace_all(&t, "readConfig").as_ref()).unwrap();
+                }
+            }),
         ];
         for sc in scenarios() {
             let ws = tmp(sc.id);
@@ -398,11 +608,34 @@ mod tests {
                 assert!(big_config().lines().nth(263).unwrap().contains("MAX_RETRIES = 7"));
                 continue;
             }
+            if sc.id == "find_definition" {
+                assert!((sc.check)(&ws, "The rate is 15%").is_err());
+                assert!((sc.check)(&ws, "13").is_ok() && (sc.check)(&ws, "13%").is_ok());
+                continue;
+            }
             assert!((sc.check)(&ws, "").is_err(), "{} passes without any change", sc.id);
             let (_, f) = solve.iter().find(|(id, _)| *id == sc.id).unwrap();
             f(&ws);
             assert!((sc.check)(&ws, "").is_ok(), "{} solution rejected: {:?}", sc.id, (sc.check)(&ws, ""));
         }
+    }
+
+    #[test]
+    fn rename_checks_catch_overreach_and_the_bug_hides_from_the_symptom() {
+        // a blanket text replace also renames loadConfigFile: rejected
+        let ws = tmp("rename_bad");
+        write_files(&ws, &config_project()).unwrap();
+        for (p, t) in js_files(&ws) {
+            std::fs::write(ws.join(&p), t.replace("loadConfig", "readConfig")).unwrap();
+        }
+        let sc = scenarios().into_iter().find(|s| s.id == "rename_symbol_multi").unwrap();
+        assert!((sc.check)(&ws, "").unwrap_err().contains("loadConfigFile"));
+        // the code map ranks the shared helper module high, and finds the buggy function directly
+        let ws = tmp("shop_map");
+        write_files(&ws, &shop()).unwrap();
+        let m = crate::codemap::fresh(&ws).unwrap();
+        assert_eq!(m.lk().rank_files("")[0].0, "shop/util/money.py");
+        assert!(crate::codemap::tool(&ws, &json!({"action":"find","name":"apply_discount"}), 4000).unwrap().contains("shop/util/money.py:5"));
     }
 
     #[test]

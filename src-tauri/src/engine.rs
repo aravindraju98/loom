@@ -11,7 +11,6 @@ use tauri::{AppHandle, Emitter, State};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Not 8080: Steam's web helper holds it on this machine, and PolyStrata refuses to start on a busy port.
 pub const POLY_PORT: u16 = 8090;
 pub const LLAMA_PORT: u16 = 8081;
@@ -26,6 +25,8 @@ struct Running {
     started: Instant,
     api_key: String,
     ctx: u32,
+    /// the loaded model accepts images
+    vision: bool,
 }
 
 /// A remote OpenAI-compatible endpoint used instead of a local engine.
@@ -107,26 +108,26 @@ pub struct EngineStatus {
     pub base_url: String,
     pub error: String,
     pub uptime_secs: u64,
+    /// the loaded model accepts image input (an image projector is loaded; remote endpoints are assumed to)
+    pub vision: bool,
 }
 
-fn kill_tree(pid: u32) {
-    let _ = std::process::Command::new("taskkill")
-        .args(["/PID", &pid.to_string(), "/T", "/F"])
-        .creation_flags_hidden()
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+/// Does a PolyStrata launch profile load an image reader? (`--mmproj <file>` or `--vision <mode>` other than no/off)
+pub fn profile_has_vision(path: &str) -> bool {
+    let Ok(bytes) = std::fs::read(path) else { return false };
+    let text = crate::textfile::decode(&bytes).text;
+    let Ok(j) = serde_json::from_str::<serde_json::Value>(&text) else { return false };
+    let args: Vec<&str> = j["args"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect()).unwrap_or_default();
+    let flag =
+        args.iter().enumerate().any(|(i, a)| *a == "--mmproj" || (*a == "--vision" && !matches!(args.get(i + 1), Some(&"no") | Some(&"off") | Some(&"false"))));
+    // strata-poly has no such flag: its profile carries a "vision" section naming the picture reader and the projector
+    let section = j["vision"].as_object().is_some_and(|v| {
+        v.get("exe").and_then(|x| x.as_str()).is_some_and(|s| !s.is_empty()) && v.get("mmproj").and_then(|x| x.as_str()).is_some_and(|s| !s.is_empty())
+    });
+    flag || section
 }
 
-trait HiddenExt {
-    fn creation_flags_hidden(&mut self) -> &mut Self;
-}
-impl HiddenExt for std::process::Command {
-    fn creation_flags_hidden(&mut self) -> &mut Self {
-        use std::os::windows::process::CommandExt;
-        self.creation_flags(CREATE_NO_WINDOW)
-    }
-}
+use crate::platform::kill_tree;
 
 impl Engine {
     fn push_log(&self, line: String) {
@@ -157,6 +158,7 @@ impl Engine {
                 model_id: format!("remote:{}", r.id),
                 model_name: format!("{} · {}", r.name, r.model),
                 base_url: r.base,
+                vision: true,
                 ..Default::default()
             };
         }
@@ -173,6 +175,7 @@ impl Engine {
                 base_url: format!("http://127.0.0.1:{}", r.port),
                 error,
                 uptime_secs: r.started.elapsed().as_secs(),
+                vision: r.vision,
             },
             None => EngineStatus {
                 state: if state.is_empty() || state == "ready" || state == "loading" { "idle".into() } else { state },
@@ -216,6 +219,11 @@ impl Engine {
         }
     }
 
+    /// The process of the running local engine (PolyStrata's runs the engine as a child of it).
+    pub async fn running_pid(&self) -> Option<u32> {
+        self.running.lock().await.as_ref().map(|r| r.pid).filter(|p| *p != 0)
+    }
+
     /// Synchronous kill for app exit.
     pub fn kill_blocking(&self) {
         if let Ok(mut g) = self.running.try_lock() {
@@ -253,7 +261,136 @@ fn pipe_logs(engine: &Engine, child: &mut Child) {
 /// Profiles written by PolyStrata's setup can point at model files that have since moved. Write a copy (under
 /// %APPDATA%\harness\profiles) where every missing .gguf path is replaced by the same file name found in the library.
 /// PolyStrata's own files are never modified.
-pub fn patched_profile(profile: &str, all: &[models::ModelEntry]) -> Result<String, String> {
+/// Apply load options to a PolyStrata profile's `args` and `env`. Flags already in the profile are replaced
+/// in place; everything else in it is kept as it is.
+/// PolyStrata's drafter choices (strata_control/drafting.py MODES)
+pub const POLY_DRAFTING: [&str; 4] = ["auto", "mtp", "dflash2", "off"];
+
+pub fn apply_poly_config(json: &mut serde_json::Value, c: &store::LoadConfig) {
+    use serde_json::{json, Value};
+    fn set(args: &mut Vec<Value>, flag: &str, val: String) {
+        if let Some(i) = args.iter().position(|a| a.as_str() == Some(flag)) {
+            if i + 1 < args.len() && !args[i + 1].as_str().unwrap_or("").starts_with("--") {
+                args[i + 1] = Value::String(val);
+            } else {
+                args.insert(i + 1, Value::String(val));
+            }
+        } else {
+            args.push(Value::String(flag.into()));
+            args.push(Value::String(val));
+        }
+    }
+    fn switch(args: &mut Vec<Value>, flag: &str, on: bool) {
+        let has = args.iter().any(|a| a.as_str() == Some(flag));
+        if on && !has {
+            args.push(Value::String(flag.into()));
+        } else if !on {
+            args.retain(|a| a.as_str() != Some(flag));
+        }
+    }
+    if !json.get("args").is_some_and(Value::is_array) {
+        json["args"] = json!([]);
+    }
+    // PolyStrata's server reads "drafting" from the run config at every start and falls back by itself when the chosen
+    // drafter is not on this PC; "mtp": false (setup's Off) would strip the draft layer whatever is chosen here
+    if let Some(mode) = c.poly_drafting.as_deref().filter(|m| POLY_DRAFTING.contains(m)) {
+        json["drafting"] = json!(mode);
+        let off = mode == "off";
+        if off {
+            json["mtp"] = json!(false);
+        } else if json.get("mtp") == Some(&json!(false)) {
+            json.as_object_mut().expect("the profile is an object").remove("mtp");
+        }
+        if !off {
+            json["args"].as_array_mut().expect("args is an array").retain(|a| a.as_str() != Some("--no-draft"));
+        }
+    }
+    let default_kv = poly_default_kv(json);
+    let basinkv = json.get("basinkv") == Some(&json!(true));
+    let args = json["args"].as_array_mut().expect("args is an array");
+    if let Some(v) = c.ctx {
+        set(args, "--max-context", v.to_string());
+    }
+    match c.kv.as_deref().filter(|v| !v.is_empty()) {
+        Some(v) => set(args, "--kv", v.to_string()),
+        // none chosen and none in the profile: 8-bit instead of strata-poly's fp16 (a --kv in extra args still wins)
+        None => {
+            if let (Some(d), false) = (default_kv, args.iter().any(|a| a.as_str() == Some("--kv"))) {
+                set(args, "--kv", d.to_string());
+            }
+        }
+    }
+    if let Some(v) = c.threads.filter(|v| *v > 0) {
+        set(args, "--threads", v.to_string());
+    }
+    if let Some(v) = c.tail_skip {
+        set(args, "--tail-skip", v.to_string());
+    }
+    if let Some(on) = c.vram_pool {
+        switch(args, "--vram-pool", on);
+    }
+    if let Some(false) = c.vision {
+        switch(args, "--vision", false);
+    }
+    if let Some(v) = c.prompt_batch.filter(|v| *v > 0) {
+        set(args, "--prompt-batch", v.to_string());
+    }
+    if let Some(v) = c.expert_swaps {
+        set(args, "--expert-swaps", v.to_string());
+    }
+    if let Some(v) = c.ram_experts_mib.filter(|v| *v > 0) {
+        set(args, "--ram-experts-mib", v.to_string());
+    }
+    if let Some(on) = c.lock_experts {
+        switch(args, "--lock-experts", on);
+    }
+    if let Some(on) = c.poly_draft {
+        switch(args, "--no-draft", !on);
+    }
+    // typed flags last: each replaces the same flag from the profile or the options above
+    let extra = split_args(c.poly_extra_args.as_deref().unwrap_or(""));
+    let mut i = 0;
+    while i < extra.len() {
+        let flag = &extra[i];
+        if !flag.starts_with("--") {
+            i += 1;
+            continue;
+        }
+        match extra.get(i + 1).filter(|v| !v.starts_with("--")) {
+            Some(v) => {
+                set(args, flag, v.clone());
+                i += 2;
+            }
+            None => {
+                switch(args, flag, true);
+                i += 1;
+            }
+        }
+    }
+    // BasinKV keeps its own KV formats (an FP16 slab in VRAM, int8 / int4 in RAM) and the engine refuses it beside
+    // --kv or --kv-resident: the 8-bit default above must not be added then
+    if basinkv || args.iter().any(|a| matches!(a.as_str(), Some("--basinkv") | Some("--kv-sparse"))) {
+        for flag in ["--kv", "--kv-resident"] {
+            if let Some(i) = args.iter().position(|a| a.as_str() == Some(flag)) {
+                let with_value = args.get(i + 1).and_then(Value::as_str).is_some_and(|v| !v.starts_with("--"));
+                args.drain(i..if with_value { i + 2 } else { i + 1 });
+            }
+        }
+    }
+    if let Some(on) = c.hip_value_split {
+        if !json.get("env").is_some_and(Value::is_object) {
+            json["env"] = json!({});
+        }
+        let env = json["env"].as_object_mut().expect("env is an object");
+        if on {
+            env.insert("STRATA_HIP_VALUE_SPLIT".into(), json!("1"));
+        } else {
+            env.remove("STRATA_HIP_VALUE_SPLIT");
+        }
+    }
+}
+
+pub fn patched_profile(profile: &str, all: &[models::ModelEntry], cfg: Option<&store::LoadConfig>) -> Result<String, String> {
     use serde_json::Value;
     let text = std::fs::read_to_string(profile).map_err(|e| format!("cannot read profile: {e}"))?;
     let mut json: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| format!("bad profile JSON: {e}"))?;
@@ -283,6 +420,9 @@ pub fn patched_profile(profile: &str, all: &[models::ModelEntry]) -> Result<Stri
     }
     let mut changed = vec![];
     walk(&mut json, &by_name, &mut changed);
+    if let Some(c) = cfg {
+        apply_poly_config(&mut json, c);
+    }
     let dir = store::data_dir().join("profiles");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let out = dir.join(Path::new(profile).file_name().unwrap_or_default());
@@ -298,7 +438,50 @@ pub fn bind_host(s: &store::Settings) -> &'static str {
     }
 }
 
-pub fn llama_args(m: &models::ModelEntry, s: &store::Settings, ctx: u32, port: u16, vision: bool) -> Vec<String> {
+/// What to do about a load failure the engine's log explains, in plain words.
+pub fn load_hint(log: &[String]) -> Option<String> {
+    let line = log.iter().find(|l| l.contains("unknown model architecture"))?;
+    let arch = line.split("unknown model architecture:").nth(1).map(|s| s.trim().trim_matches(['\'', '"']).to_string()).unwrap_or_default();
+    let what = if arch.is_empty() { "this model's architecture".to_string() } else { format!("the model's architecture ({arch})") };
+    Some(format!("This llama.cpp build doesn't support {what} yet. Get a newer build in Settings → Runtimes, then load it again."))
+}
+
+/// The KV cache type when none is chosen: 8-bit, half the memory of llama.cpp's own f16 default.
+pub const DEFAULT_KV: &str = "q8_0";
+
+/// llama.cpp's K and V cache types: the chosen ones, else q8_0. A quantized V cache needs flash attention, so with
+/// flash attention off an unchosen V stays f16 (llama.cpp refuses to start otherwise).
+pub fn kv_types(s: &store::Settings) -> (String, String) {
+    let pick = |t: &str, fallback: &str| if t.trim().is_empty() { fallback.to_string() } else { t.trim().to_string() };
+    let v_default = if s.flash_attn == "off" { "f16" } else { DEFAULT_KV };
+    (pick(&s.cache_type_k, DEFAULT_KV), pick(&s.cache_type_v, v_default))
+}
+
+/// The 8-bit `--kv` a strata-poly profile's model family takes (PolyStrata's setup.py POLY_KV), found from the pack
+/// folder its files sit in (`packs\<family>-<model>`). None for the older strata.exe engine (its default is already
+/// int8) and for families with no 8-bit format, which keep fp16.
+pub fn poly_default_kv(json: &serde_json::Value) -> Option<&'static str> {
+    let exe = json.get("exe").and_then(|v| v.as_str()).unwrap_or("");
+    let exe_name = Path::new(exe).file_name().and_then(|n| n.to_str()).unwrap_or("").to_lowercase();
+    if !exe_name.starts_with("strata-poly") {
+        return None;
+    }
+    let mut texts: Vec<&str> = json.get("args").and_then(|a| a.as_array()).map(|a| a.iter().filter_map(|v| v.as_str()).collect()).unwrap_or_default();
+    texts.extend(json.get("tokenizer").and_then(|v| v.as_str()));
+    let family = texts.iter().find_map(|t| {
+        let parts: Vec<&str> = t.split(['\\', '/']).collect();
+        let i = parts.iter().position(|p| p.eq_ignore_ascii_case("packs"))?;
+        let tag = parts.get(i + 1)?.to_lowercase();
+        Some(tag.split('-').next().unwrap_or("").to_string())
+    })?;
+    match family.as_str() {
+        "qwen36" | "ornith" | "ornith122" | "tiel" | "minicpmv" | "kolibri" | "flint" | "lfm25" => Some("q8_0"),
+        "gemma4" => Some("int8"),
+        _ => None,
+    }
+}
+
+pub fn llama_args(m: &models::ModelEntry, s: &store::Settings, cfg: &store::LoadConfig, ctx: u32, port: u16, vision: bool) -> Vec<String> {
     let mut a: Vec<String> = vec![
         "-m".into(),
         m.id.clone(),
@@ -318,14 +501,38 @@ pub fn llama_args(m: &models::ModelEntry, s: &store::Settings, ctx: u32, port: u
     if matches!(s.flash_attn.as_str(), "on" | "off") {
         a.extend(["-fa".into(), s.flash_attn.clone()]);
     }
-    if !s.cache_type_k.is_empty() {
-        a.extend(["-ctk".into(), s.cache_type_k.clone()]);
-    }
-    if !s.cache_type_v.is_empty() {
-        a.extend(["-ctv".into(), s.cache_type_v.clone()]);
-    }
+    let (ctk, ctv) = kv_types(s);
+    a.extend(["-ctk".into(), ctk, "-ctv".into(), ctv]);
     if s.parallel > 0 {
         a.extend(["-np".into(), s.parallel.to_string()]);
+    }
+    let mut opt = |flag: &str, v: Option<String>| {
+        if let Some(v) = v {
+            a.extend([flag.to_string(), v]);
+        }
+    };
+    opt("-t", cfg.threads.filter(|n| *n > 0).map(|n| n.to_string()));
+    opt("-b", cfg.batch.filter(|n| *n > 0).map(|n| n.to_string()));
+    opt("-ub", cfg.ubatch.filter(|n| *n > 0).map(|n| n.to_string()));
+    opt("--rope-freq-base", cfg.rope_freq_base.filter(|f| *f > 0.0).map(|f| f.to_string()));
+    opt("--rope-freq-scale", cfg.rope_freq_scale.filter(|f| *f > 0.0).map(|f| f.to_string()));
+    if !m.arch.is_empty() {
+        opt("--override-kv", cfg.experts_used.filter(|n| *n > 0).map(|n| format!("{}.expert_used_count=int:{n}", m.arch)));
+    }
+    opt("-md", cfg.draft_model.clone().filter(|p| !p.trim().is_empty()));
+    if cfg.draft_model.as_deref().is_some_and(|p| !p.trim().is_empty()) {
+        opt("--draft-max", cfg.draft_max.filter(|n| *n > 0).map(|n| n.to_string()));
+    }
+    match cfg.cpu_moe {
+        Some(n) if n > 0 && m.kv.layers > 0 && u64::from(n) >= m.kv.layers => a.push("--cpu-moe".into()),
+        Some(n) if n > 0 => a.extend(["--n-cpu-moe".into(), n.to_string()]),
+        _ => {}
+    }
+    if cfg.kv_offload == Some(false) {
+        a.push("--no-kv-offload".into());
+    }
+    if cfg.kv_unified == Some(true) {
+        a.push("--kv-unified".into());
     }
     // the API key goes in LLAMA_API_KEY (set by engine_load), not argv, so it isn't visible in the process list
     if vision {
@@ -336,6 +543,30 @@ pub fn llama_args(m: &models::ModelEntry, s: &store::Settings, ctx: u32, port: u
     }
     a.extend(split_args(&s.llama_extra_args));
     a
+}
+
+/// mlock / mmap as environment variables: newer llama-server builds replaced `--mlock` and `--no-mmap` with
+/// `--load-mode`, and an unknown flag stops the server, while an unknown `LLAMA_ARG_*` variable is ignored. Both
+/// spellings are set so any build gets the one it reads.
+pub fn llama_env(cfg: &store::LoadConfig) -> Vec<(&'static str, String)> {
+    let mlock = cfg.mlock == Some(true);
+    let mmap = cfg.mmap != Some(false);
+    if !mlock && mmap {
+        return vec![];
+    }
+    let mode = match (mmap, mlock) {
+        (true, true) => "mmap+mlock",
+        (false, true) => "mlock",
+        _ => "none",
+    };
+    let mut v = vec![("LLAMA_ARG_LOAD_MODE", mode.to_string())];
+    if mlock {
+        v.push(("LLAMA_ARG_MLOCK", "1".into()));
+    }
+    if !mmap {
+        v.push(("LLAMA_ARG_NO_MMAP", "1".into()));
+    }
+    v
 }
 
 /// List model ids from a remote OpenAI-compatible endpoint (also serves as a connection test).
@@ -435,8 +666,14 @@ pub async fn engine_load(
     engine: Option<String>,
     ctx: Option<u32>,
     vision: Option<bool>,
+    config: Option<store::LoadConfig>,
 ) -> Result<(), String> {
-    let settings = store::load_settings();
+    let global = store::load_settings();
+    // this load's options, else the ones remembered for the model; unset fields fall back to the global settings
+    let cfg = config.or_else(|| global.model_configs.get(&model_id).cloned()).unwrap_or_default();
+    let settings = cfg.merged(&global);
+    let ctx = ctx.or(cfg.ctx);
+    let vision = vision.or(cfg.vision);
 
     // remote OpenAI-compatible endpoint: no process to start
     if let Some(pid) = model_id.strip_prefix("remote:") {
@@ -474,15 +711,21 @@ pub async fn engine_load(
     eng.log.lk().clear();
     let my_gen = *eng.generation.lk();
 
+    let mut has_vision = m.mmproj.is_some() && vision.unwrap_or(true);
     let (mut cmd, port, health, display) = if use_engine == "polystrata" {
-        let profile = m.profile.clone().ok_or("no PolyStrata launch profile (strata-*.json) matches this model")?;
-        let profile = patched_profile(&profile, &all)?;
-        let root = Path::new(&settings.polystrata_dir);
+        let original = m.profile.clone().ok_or("no PolyStrata launch profile (strata-*.json) matches this model")?;
+        let profile = patched_profile(&original, &all, Some(&cfg))?;
+        has_vision = profile_has_vision(&profile);
+        // the install the profile came from (several can be configured), else the first configured folder
+        let root = models::profile_root(&original)
+            .or_else(|| models::polystrata_roots(&settings.polystrata_dir).into_iter().next())
+            .ok_or("no PolyStrata folder is set")?;
         let py = root.join("terminal").join(".venv").join("Scripts").join("python.exe");
         let server = root.join("terminal").join("serve").join("server.py");
         if !py.exists() || !server.exists() {
-            return Err(format!("PolyStrata not found under {}", settings.polystrata_dir));
+            return Err(format!("PolyStrata not found under {}", root.display()));
         }
+        eng.push_log(format!("[harness] PolyStrata {} with {}", root.display(), Path::new(&original).file_name().unwrap_or_default().to_string_lossy()));
         // the profile's display name is the id the server serves
         let port = if settings.poly_port == 0 { POLY_PORT } else { settings.poly_port };
         let mut c = Command::new(py);
@@ -507,7 +750,13 @@ pub async fn engine_load(
         }
         let port = if settings.llama_port == 0 { LLAMA_PORT } else { settings.llama_port };
         let mut c = Command::new(exe);
-        c.current_dir(exe.parent().unwrap_or(Path::new("."))).args(llama_args(&m, &settings, ctx, port, vision.unwrap_or(true)));
+        let args = llama_args(&m, &settings, &cfg, ctx, port, vision.unwrap_or(true));
+        eng.push_log(format!("[harness] llama-server {}", args.join(" ")));
+        c.current_dir(exe.parent().unwrap_or(Path::new("."))).args(args);
+        for (k, v) in llama_env(&cfg) {
+            eng.push_log(format!("[harness] {k}={v}"));
+            c.env(k, v);
+        }
         if !settings.api_key.is_empty() {
             c.env("LLAMA_API_KEY", &settings.api_key);
         } else {
@@ -515,13 +764,24 @@ pub async fn engine_load(
         }
         (c, port, "/health", m.name.clone())
     };
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
-    {
-        cmd.creation_flags(CREATE_NO_WINDOW);
+    // a model left running by an earlier session (or another program) holds the port: say who, instead of the engine's usage text
+    if crate::procjob::port_busy(port) {
+        let who = match crate::procjob::port_owner(port) {
+            Some((pid, name)) => format!("{name} (process {pid})"),
+            None => "another program".into(),
+        };
+        let msg = format!(
+            "port {port} is already in use by {who}. It may be a model left running by an earlier Harness session: end that process in              Task Manager (it frees its VRAM too), or pick another port in Settings → Server."
+        );
+        eng.set_state(&app, "error", &msg);
+        return Err(msg);
     }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    crate::platform::background(&mut cmd);
     eng.push_log(format!("[harness] starting {use_engine} for {}", m.name));
     let mut child = cmd.spawn().map_err(|e| format!("could not start {use_engine}: {e}"))?;
     let pid = child.id().unwrap_or(0);
+    crate::procjob::adopt(pid); // ends with the app, however the app ends
     pipe_logs(&eng, &mut child);
     {
         let mut g = eng.running.lock().await;
@@ -535,6 +795,7 @@ pub async fn engine_load(
             started: Instant::now(),
             api_key: settings.api_key.clone(),
             ctx,
+            vision: has_vision,
         });
     }
     eng.set_state(&app, "loading", "");
@@ -559,7 +820,8 @@ pub async fn engine_load(
                             let l = eng.log.lk();
                             l.iter().rev().take(6).rev().cloned().collect()
                         };
-                        let msg = format!("{use_engine} exited ({status}) while loading. {}", tail.join(" | "));
+                        let hint = load_hint(&tail).map(|h| format!("{h} ")).unwrap_or_default();
+                        let msg = format!("{hint}{use_engine} exited ({status}) while loading. {}", tail.join(" | "));
                         eng.set_state(&app, "error", &msg);
                         return Err(msg);
                     }
@@ -585,6 +847,33 @@ pub async fn engine_load(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn vision_in_a_polystrata_profile() {
+        let dir = std::env::temp_dir().join(format!("harness-vision-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, args: serde_json::Value| {
+            let p = dir.join(name);
+            std::fs::write(&p, serde_json::json!({"args": args}).to_string()).unwrap();
+            p.to_string_lossy().into_owned()
+        };
+        assert!(profile_has_vision(&write("a.json", serde_json::json!(["--model", "m.gguf", "--mmproj", "p.gguf"]))));
+        assert!(profile_has_vision(&write("b.json", serde_json::json!(["--vision", "cpu"]))));
+        assert!(!profile_has_vision(&write("c.json", serde_json::json!(["--vision", "no"]))));
+        assert!(!profile_has_vision(&write("d.json", serde_json::json!(["--model", "m.gguf", "--kv-whole"]))));
+        let raw = |name: &str, v: serde_json::Value| {
+            let p = dir.join(name);
+            std::fs::write(&p, v.to_string()).unwrap();
+            p.to_string_lossy().into_owned()
+        };
+        assert!(profile_has_vision(&raw(
+            "e.json",
+            serde_json::json!({"args": ["--model", "m.gguf"], "vision": {"exe": "strata-vision.exe", "mmproj": "p.gguf"}})
+        )));
+        assert!(!profile_has_vision(&raw("f.json", serde_json::json!({"args": ["--model", "m.gguf"], "vision": {}}))));
+        assert!(!profile_has_vision(dir.join("missing.json").to_str().unwrap()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     #[test]
@@ -636,11 +925,222 @@ mod tests {
             engine: "polystrata".into(),
             auto_engine: "polystrata".into(),
             profile: None,
+            ..Default::default()
         };
-        let out = patched_profile(prof.to_str().unwrap(), &[entry]).unwrap();
+        let out = patched_profile(prof.to_str().unwrap(), &[entry], None).unwrap();
         let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(out).unwrap()).unwrap();
         assert_eq!(v["args"][1].as_str().unwrap(), real.to_str().unwrap());
         assert_eq!(v["args"][3], "Z:/gone/other.gguf"); // unknown file left alone
         assert_eq!(v["vision"]["model"].as_str().unwrap(), real.to_str().unwrap());
+    }
+
+    #[test]
+    fn load_config_rewrites_polystrata_profile() {
+        let mut p = serde_json::json!({
+            "args": ["--pack", "x", "--max-context", "65536", "--kv", "int8", "--mmap-experts", "--vision"],
+            "env": {"STRATA_HIPBLASLT_TUNING": "t.txt"}
+        });
+        let c = store::LoadConfig {
+            ctx: Some(32768),
+            kv: Some("q8_0".into()),
+            threads: Some(8),
+            vram_pool: Some(true),
+            vision: Some(false),
+            hip_value_split: Some(true),
+            ..Default::default()
+        };
+        apply_poly_config(&mut p, &c);
+        let args: Vec<&str> = p["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap()).collect();
+        assert_eq!(args, ["--pack", "x", "--max-context", "32768", "--kv", "q8_0", "--mmap-experts", "--threads", "8", "--vram-pool"]);
+        assert_eq!(p["env"]["STRATA_HIP_VALUE_SPLIT"], "1");
+        assert_eq!(p["env"]["STRATA_HIPBLASLT_TUNING"], "t.txt");
+        // turning things off again
+        apply_poly_config(&mut p, &store::LoadConfig { vram_pool: Some(false), hip_value_split: Some(false), ..Default::default() });
+        assert!(!p["args"].as_array().unwrap().iter().any(|a| a == "--vram-pool"));
+        assert!(p["env"].get("STRATA_HIP_VALUE_SPLIT").is_none());
+        // no options: unchanged
+        let before = p.clone();
+        apply_poly_config(&mut p, &store::LoadConfig::default());
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn more_polystrata_options_and_typed_flags() {
+        let mut p = serde_json::json!({ "args": ["--pack", "x", "--tail-skip", "6", "--prompt-batch", "512"] });
+        let c = store::LoadConfig {
+            prompt_batch: Some(2048),
+            expert_swaps: Some(128),
+            ram_experts_mib: Some(12288),
+            lock_experts: Some(true),
+            poly_draft: Some(false),
+            poly_extra_args: Some("--tail-skip 2 --kv-whole --cache-bias 0.5".into()),
+            ..Default::default()
+        };
+        apply_poly_config(&mut p, &c);
+        let args: Vec<&str> = p["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap()).collect();
+        assert_eq!(
+            args,
+            [
+                "--pack",
+                "x",
+                "--tail-skip",
+                "2",
+                "--prompt-batch",
+                "2048",
+                "--expert-swaps",
+                "128",
+                "--ram-experts-mib",
+                "12288",
+                "--lock-experts",
+                "--no-draft",
+                "--kv-whole",
+                "--cache-bias",
+                "0.5"
+            ]
+        );
+        // guessing ahead back on removes --no-draft
+        apply_poly_config(&mut p, &store::LoadConfig { poly_draft: Some(true), ..Default::default() });
+        assert!(!p["args"].as_array().unwrap().iter().any(|a| a == "--no-draft"));
+    }
+
+    #[test]
+    fn basinkv_gets_no_kv_format() {
+        // BasinKV from the extra arguments: no 8-bit default, and a --kv in the profile goes
+        let mut p = serde_json::json!({ "args": ["--model", "E:/m/packs/qwen4-x/m.gguf", "--kv", "q8_0", "--kv-whole"] });
+        apply_poly_config(&mut p, &store::LoadConfig { poly_extra_args: Some("--basinkv --basinkv-kv-quant wht_int4".into()), ..Default::default() });
+        let args: Vec<&str> = p["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap()).collect();
+        assert_eq!(args, ["--model", "E:/m/packs/qwen4-x/m.gguf", "--kv-whole", "--basinkv", "--basinkv-kv-quant", "wht_int4"]);
+        // or from the run config's own "basinkv": true
+        let mut p = serde_json::json!({ "basinkv": true, "args": ["--model", "E:/m/packs/qwen36-x/m.gguf"] });
+        apply_poly_config(&mut p, &store::LoadConfig::default());
+        assert!(!p["args"].as_array().unwrap().iter().any(|a| a == "--kv"));
+    }
+
+    #[test]
+    fn polystrata_drafter_choice() {
+        let mut p = serde_json::json!({ "args": ["--pack", "x", "--no-draft"], "mtp": false });
+        apply_poly_config(&mut p, &store::LoadConfig { poly_drafting: Some("dflash2".into()), ..Default::default() });
+        assert_eq!(p["drafting"], "dflash2");
+        assert!(p.get("mtp").is_none(), "setup's Off no longer strips the draft layer");
+        assert!(!p["args"].as_array().unwrap().iter().any(|a| a == "--no-draft"));
+        apply_poly_config(&mut p, &store::LoadConfig { poly_drafting: Some("off".into()), ..Default::default() });
+        assert_eq!((p["drafting"].as_str(), p["mtp"].as_bool()), (Some("off"), Some(false)));
+        // anything else is ignored, and no choice leaves the profile's own
+        let before = p.clone();
+        apply_poly_config(&mut p, &store::LoadConfig { poly_drafting: Some("--evil".into()), ..Default::default() });
+        apply_poly_config(&mut p, &store::LoadConfig::default());
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn llama_args_use_the_model_config() {
+        let m = models::ModelEntry {
+            id: "D:/m/model.gguf".into(),
+            name: "m".into(),
+            arch: "qwen3moe".into(),
+            size_bytes: 1,
+            mmproj: Some("D:/m/mmproj.gguf".into()),
+            engine: "llama".into(),
+            auto_engine: "llama".into(),
+            kv: crate::gguf::KvShape { layers: 48, ..Default::default() },
+            experts: 128,
+            experts_used: 8,
+            ..Default::default()
+        };
+        let cfg = store::LoadConfig { gpu_layers: Some(40), cache_type_k: Some("q8_0".into()), cache_type_v: Some("q8_0".into()), ..Default::default() };
+        let s = cfg.merged(&store::Settings::default());
+        let a = llama_args(&m, &s, &cfg, 16384, 8081, false).join(" ");
+        assert!(a.contains("-c 16384"), "{a}");
+        assert!(a.contains("-ngl 40") && !a.contains("--fit"), "{a}");
+        assert!(a.contains("-ctk q8_0 -ctv q8_0"), "{a}");
+        assert!(!a.contains("--mmproj"), "{a}");
+        assert!(!a.contains("--n-cpu-moe") && !a.contains("--no-mmap") && !a.contains(" -t "), "{a}");
+
+        // the advanced options
+        let cfg = store::LoadConfig {
+            threads: Some(6),
+            batch: Some(1024),
+            cpu_moe: Some(12),
+            experts_used: Some(6),
+            kv_offload: Some(false),
+            mmap: Some(false),
+            mlock: Some(true),
+            draft_model: Some("D:/m/small.gguf".into()),
+            draft_max: Some(8),
+            ..Default::default()
+        };
+        let a = llama_args(&m, &cfg.merged(&store::Settings::default()), &cfg, 8192, 8081, false).join(" ");
+        for want in
+            ["-t 6", "-b 1024", "--n-cpu-moe 12", "--override-kv qwen3moe.expert_used_count=int:6", "--no-kv-offload", "-md D:/m/small.gguf", "--draft-max 8"]
+        {
+            assert!(a.contains(want), "{want} missing: {a}");
+        }
+        // mlock / mmap go in the environment, in the spellings of old and new builds
+        assert!(!a.contains("mlock") && !a.contains("mmap"), "{a}");
+        assert_eq!(llama_env(&cfg), vec![("LLAMA_ARG_LOAD_MODE", "mlock".to_string()), ("LLAMA_ARG_MLOCK", "1".into()), ("LLAMA_ARG_NO_MMAP", "1".into())]);
+        assert!(llama_env(&store::LoadConfig::default()).is_empty());
+        // every layer's experts on the CPU
+        let cfg = store::LoadConfig { cpu_moe: Some(48), ..Default::default() };
+        let a = llama_args(&m, &store::Settings::default(), &cfg, 8192, 8081, false).join(" ");
+        assert!(a.contains("--cpu-moe") && !a.contains("--n-cpu-moe"), "{a}");
+    }
+
+    #[test]
+    fn explains_an_unknown_architecture() {
+        let log = vec![
+            "0.00.490.181 E llama_model_load: error loading model: unknown model architecture: 'inkling2_loop'".to_string(),
+            "0.00.490.193 E llama_model_load_from_file_impl: failed to load model".into(),
+        ];
+        let h = load_hint(&log).unwrap();
+        assert!(h.contains("(inkling2_loop)") && h.contains("Settings → Runtimes"), "{h}");
+        assert_eq!(load_hint(&["out of memory".to_string()]), None);
+    }
+
+    #[test]
+    fn kv_cache_defaults_to_8_bit() {
+        let m = models::ModelEntry { id: "m.gguf".into(), engine: "llama".into(), ..Default::default() };
+        let s = store::Settings::default();
+        let a = llama_args(&m, &s, &store::LoadConfig::default(), 8192, 8081, false).join(" ");
+        assert!(a.contains("-ctk q8_0 -ctv q8_0"), "{a}");
+        // larger types stay available when chosen
+        let cfg = store::LoadConfig { cache_type_k: Some("f16".into()), cache_type_v: Some("bf16".into()), ..Default::default() };
+        let a = llama_args(&m, &cfg.merged(&s), &cfg, 8192, 8081, false).join(" ");
+        assert!(a.contains("-ctk f16 -ctv bf16"), "{a}");
+        // a quantized V cache needs flash attention: with it off, an unchosen V stays f16
+        let cfg = store::LoadConfig { flash_attn: Some("off".into()), ..Default::default() };
+        let a = llama_args(&m, &cfg.merged(&s), &cfg, 8192, 8081, false).join(" ");
+        assert!(a.contains("-fa off") && a.contains("-ctk q8_0 -ctv f16"), "{a}");
+    }
+
+    #[test]
+    fn poly_kv_defaults_to_the_familys_8_bit_format() {
+        use serde_json::json;
+        let args = |p: &serde_json::Value| p["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap().to_string()).collect::<Vec<_>>().join(" ");
+        let none = store::LoadConfig::default();
+        let qwen =
+            json!({"exe": "D:\\P\\engine-poly\\strata-poly.exe", "args": ["--model", "m.gguf"], "tokenizer": "E:\\data\\packs\\qwen36-qwen3.6-35b\\tokenizer"});
+        let mut p = qwen.clone();
+        apply_poly_config(&mut p, &none);
+        assert_eq!(args(&p), "--model m.gguf --kv q8_0");
+        // Gemma 4 takes int8; the family is also read from an argument's pack folder
+        let mut p = json!({"exe": "strata-poly.exe", "args": ["--expert-profile", "E:/d/packs/gemma4-26b/expert-profile.txt"]});
+        apply_poly_config(&mut p, &none);
+        assert!(args(&p).ends_with("--kv int8"), "{}", args(&p));
+        // the profile's own --kv, a chosen one (fp16 too) and one in extra args are kept
+        let mut p = json!({"exe": "strata-poly.exe", "args": ["--kv", "q4_0"], "tokenizer": "packs/qwen36-x/tokenizer"});
+        apply_poly_config(&mut p, &none);
+        assert_eq!(args(&p), "--kv q4_0");
+        let mut p = qwen.clone();
+        apply_poly_config(&mut p, &store::LoadConfig { kv: Some("fp16".into()), ..Default::default() });
+        assert_eq!(args(&p), "--model m.gguf --kv fp16");
+        let mut p = qwen.clone();
+        apply_poly_config(&mut p, &store::LoadConfig { poly_extra_args: Some("--kv fp16".into()), ..Default::default() });
+        assert_eq!(args(&p), "--model m.gguf --kv fp16");
+        // the older engine (int8 by default) and unknown families are left alone
+        for exe in ["D:\\P\\engine\\strata.exe", "strata-poly.exe"] {
+            let mut p = json!({"exe": exe, "args": ["--pack", "E:\\packs\\newfamily-x"]});
+            apply_poly_config(&mut p, &none);
+            assert!(!args(&p).contains("--kv"), "{}", args(&p));
+        }
     }
 }

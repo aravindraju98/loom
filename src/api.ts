@@ -11,6 +11,8 @@ export interface Settings {
   auto_approve: boolean;
   temperature: number;
   system_prompt: string;
+  /** index the workspace's definitions: overview in the prompt plus the code_map tool */
+  code_map: boolean;
   engine_overrides: Record<string, string>;
   serve_on_network: boolean;
   api_key: string;
@@ -24,11 +26,99 @@ export interface Settings {
   llama_extra_args: string;
   providers: Provider[];
   hf_token: string;
+  /** web_search and web_fetch for the model */
+  web_tools?: boolean;
+  /** start a turn when a background command ends while the chat is idle */
+  bg_autorun?: boolean;
+  ask_file_edits?: boolean;
+  /** commands in Agent mode; "" follows auto_approve */
+  run_mode?: RunMode | "";
+  protect_external?: boolean;
+  protect_delete?: boolean;
+  protect_dotfiles?: boolean;
+  protect_mcp?: boolean;
+  /** Brave Search API key; without one web_search uses DuckDuckGo */
+  brave_key?: string;
   /** keys are stored in Windows Credential Manager (read-only for the UI) */
   secrets_in_keyring?: boolean;
   shell_allow: string[];
   shell_deny: string[];
+  /** the first-run setup guide was finished or dismissed */
+  onboarding_done?: boolean;
+  /** most processes a shell command may have alive at once; 0 = no limit */
+  shell_max_processes: number;
+  /** most memory (MiB) the processes of a shell command may commit together; 0 = no limit */
+  shell_max_memory_mib: number;
   trusted: string[];
+  theme: Theme;
+  /** Frosted glass: darkness of the neutral tint over the blurred desktop, 0-90 */
+  glass_tint: number;
+  /** Frosted glass: tint colour "#rrggbb" */
+  glass_color: string;
+  /** Frosted glass: the app's own tint (true) or Windows' backdrop and tint (false) */
+  glass_own_tint: boolean;
+  /** Liquid glass: bend what is under floating pieces near their edges (default on) */
+  glass_refract?: boolean;
+  /** Liquid glass: 0 (clear) to 90 (tinted) percent, default 30 */
+  liquid_tint?: number;
+  /** Windows notification when a run finishes or needs approval while the app is in the background */
+  notify?: boolean;
+  /** your changes to each theme: theme name → token ("bg", "accent", "radius", "font-scale"…) → value */
+  theme_custom?: Record<string, Record<string, string>>;
+  /** names of agent skills turned off */
+  skills_off?: string[];
+  /** most recent first, at most 8 */
+  recent_workspaces: string[];
+  /** per-model load options; unset fields use the global settings above */
+  model_configs: Record<string, LoadConfig>;
+}
+
+export type Theme = "glass" | "liquid" | "graphite" | "classic" | "light" | "dusk" | "mist" | "hearth" | "paper" | "system" | "system-soft-cool" | "system-soft-warm";
+
+/** Load options for one model (LM Studio style). Unset = use the global setting. */
+export interface LoadConfig {
+  ctx?: number;
+  gpu_layers?: number;
+  flash_attn?: "auto" | "on" | "off";
+  cache_type_k?: string;
+  cache_type_v?: string;
+  parallel?: number;
+  vision?: boolean;
+  extra_args?: string;
+  /** -b / -ub: evaluation batch sizes */
+  batch?: number;
+  ubatch?: number;
+  /** false: KV cache in system RAM (--no-kv-offload) */
+  kv_offload?: boolean;
+  mlock?: boolean;
+  /** false: --no-mmap */
+  mmap?: boolean;
+  /** MoE: expert weights of the first N layers on the CPU (all layers = --cpu-moe) */
+  cpu_moe?: number;
+  /** MoE: experts used per token */
+  experts_used?: number;
+  rope_freq_base?: number;
+  rope_freq_scale?: number;
+  kv_unified?: boolean;
+  /** speculative decoding: draft model path (-md) and tokens per draft */
+  draft_model?: string;
+  draft_max?: number;
+  /** PolyStrata --kv: fp16 | q8_0 | q4_0 | int8 | int8k | fp8 */
+  kv?: string;
+  threads?: number;
+  tail_skip?: number;
+  hip_value_split?: boolean;
+  vram_pool?: boolean;
+  /** PolyStrata --prompt-batch, --expert-swaps, --ram-experts-mib, --lock-experts; poly_draft false = --no-draft */
+  prompt_batch?: number;
+  expert_swaps?: number;
+  ram_experts_mib?: number;
+  lock_experts?: boolean;
+  poly_draft?: boolean;
+  /** which drafter guesses ahead (PolyStrata's "drafting"); replaces poly_draft */
+  poly_drafting?: "auto" | "mtp" | "dflash2" | "off" | string;
+  /** other strata-poly flags; each replaces the same flag in the profile */
+  poly_extra_args?: string;
 }
 
 export interface Provider {
@@ -70,6 +160,94 @@ export interface ModelEntry {
   engine: "polystrata" | "llama";
   auto_engine: "polystrata" | "llama";
   profile: string | null;
+  /** attention shape from the GGUF header (0 = unknown), for the KV cache estimate */
+  kv?: KvShape;
+  /** MoE: experts per layer and used per token (0 = dense / unknown) */
+  experts?: number;
+  experts_used?: number;
+}
+
+export interface KvShape {
+  layers: number;
+  heads: number;
+  kv_heads: number;
+  embd: number;
+  key_len: number;
+  value_len: number;
+  /** hybrid models: only every n-th layer has a KV cache */
+  full_attn_every: number;
+  /** with sliding-window layers or a layer loop: layer runs caching the whole context / only the last `swa_window` tokens */
+  full_apps?: number;
+  swa_apps?: number;
+  swa_window?: number;
+  swa_key_len?: number;
+  swa_value_len?: number;
+}
+
+export interface LlamaAsset { variant: string; name: string; size: number; url: string; digest: string; extra?: LlamaAsset | null }
+export interface LlamaRelease { tag: string; published: string; assets: LlamaAsset[]; recommended: string }
+export interface LlamaBuild { tag: string; variant: string; dir: string; server: string; managed: boolean; active: boolean }
+export interface PolyInstall { dir: string; version: string | null; git: boolean; profiles: number }
+
+/* PolyStrata's model store (its own catalog and setup, through its MCP server) */
+export interface PolySize {
+  model: string; about: string; download_gb: number; ram_needed_gb: number; experimental: boolean; images: boolean;
+  /** PolyStrata's own verdict for this PC; null when it couldn't check the hardware */
+  on_this_pc: "fits" | "may run slower" | string | null;
+  installed: boolean; id: string; engine_min: string | null;
+}
+export interface PolyFamily { family: string; title: string; about: string; experimental: boolean; images: boolean; sizes: PolySize[] }
+export interface PolyRecommendation { family?: string; model?: string; title?: string; context?: number; download_gb?: number; why?: string; notes?: string[] }
+export interface PolyCatalog {
+  summary: string; families: PolyFamily[]; contexts: number[]; context_note?: string;
+  recommendation: PolyRecommendation | null;
+  this_pc?: { ram_gb?: number; gpus?: { name: string; vram_gb: number; vendor?: string }[] };
+}
+export interface PolyInstallArgs { family: string; model: string; context?: number; vision?: string; data_dir?: string; gguf_dir?: string; drafter?: "mtp" | "dflash2"; mtp?: "on" | "off" }
+export interface PolyPlan {
+  title: string; family: string; model: string; context: number; images: string; download_gb: number;
+  download_left_gb: number | null; files_complete: boolean | null; partly_downloaded: boolean; ram: string | null;
+  data_folder: string; model_folder: string; disk_free_gb: number | null; disk_needed_gb: number; disk_short: string | null;
+  already_installed: boolean; takes: string; note?: string; license?: string; experimental?: boolean;
+}
+export interface PolyJob {
+  running: boolean; started?: string; model?: string; family?: string; step?: string | null;
+  download?: { file: string; done_gb: number; total_gb: number; percent: number };
+  parts?: { kind: string; name: string; done_gb: number; total_gb: number; state: string }[];
+  label?: string; phase?: string; result: string; error?: string; exit_code?: number; last_lines?: string[];
+}
+export interface PolyRelease { tag: string; published: string; url: string }
+export interface RuntimeProgress {
+  job: "llama" | "polystrata";
+  state: "downloading" | "unpacking" | "checking" | "running" | "done" | "error";
+  msg?: string;
+  done?: number;
+  total?: number;
+  server?: string;
+}
+
+/** What the platform really enforces for shell commands (see src-tauri/src/sandbox.rs). */
+export interface SandboxCapabilities {
+  process_limit: boolean;
+  memory_limit: boolean;
+  /** writes limited to the workspace by the operating system, not only by Harness's own checks */
+  confines_writes: boolean;
+}
+
+export interface MemInfo {
+  gpu: string;
+  vram_total: number;
+  /** what Windows lets an app use now; other apps' use is already taken off */
+  /** what a new load can use: free now plus what the running engine holds */
+  vram_free: number;
+  ram_total: number;
+  ram_free: number;
+  /** of the free amounts, what the running engine holds now: loading a model stops it first (0 = none running) */
+  engine_vram?: number;
+  engine_ram?: number;
+  /** physical cores and logical processors (0 = unknown) */
+  cpu_cores: number;
+  cpu_threads: number;
 }
 
 export interface EngineStatus {
@@ -81,6 +259,8 @@ export interface EngineStatus {
   base_url: string;
   error: string;
   uptime_secs: number;
+  /** the loaded model can read images (an image projector is loaded); absent from older backends */
+  vision?: boolean;
 }
 
 export interface ToolCall {
@@ -90,7 +270,8 @@ export interface ToolCall {
 }
 
 export interface Msg {
-  role: "user" | "assistant" | "tool";
+  /** "summary": earlier messages compacted into a briefing; only the model sees it as a user message */
+  role: "user" | "assistant" | "tool" | "summary";
   content: string | null;
   reasoning_content?: string;
   tool_calls?: ToolCall[];
@@ -101,6 +282,18 @@ export interface Msg {
     tok_s?: number;
     tokens?: number;
     attachments?: string[];
+    /** submit_plan result: the plan document saved in the workspace, and how it was approved */
+    plan_doc?: { title: string; path: string; rel: string; state?: "auto" | "step" | "build" };
+    /** user messages sent by an approval button: shown as a short marker instead of the instruction text */
+    approval?: { mode: "auto" | "step" | "build"; title?: string; path?: string; rel?: string };
+    /** user messages sent while the model was working (steering it mid-run) */
+    nudge?: boolean;
+    /** notes the app adds for the model: "instructions" (project instructions changed), "bg" (a background task ended) */
+    notice?: "instructions" | "bg" | string;
+    /** the file a notice is about */
+    file?: string;
+    /** user messages: attached pictures as data URLs */
+    images?: string[];
     /** stopped by the user (partial answer, or a tool that never ran) */
     cancelled?: boolean;
     /** tool run time */
@@ -117,6 +310,9 @@ export interface Msg {
     elided?: boolean;
     /** update_plan results: the checklist */
     plan?: PlanStep[];
+    /** summary messages: the user's requests kept verbatim, and how many messages were folded in */
+    requests?: string[];
+    covered?: number;
   };
 }
 
@@ -132,6 +328,24 @@ export interface FileChange {
   removed?: number;
   diff?: string;
 }
+
+/** A file tool asking to use a path outside the workspace. */
+export interface OutsidePreview {
+  kind: "outside";
+  path: string;
+}
+
+/** A tool of an MCP server that asks without a diff or command to show (only the warning). */
+export interface McpPreview {
+  kind: "mcp";
+}
+
+/** What a permission prompt shows: the change or command, and why it asks (a protection), if it says. */
+export type PermPreview = (FileChange | ShellPreview | OutsidePreview | McpPreview) & {
+  warn?: string;
+  /** no "always allow" choices: outside the workspace or destructive, decided call by call */
+  noscope?: boolean;
+};
 
 export interface ShellPreview {
   kind: "shell";
@@ -208,9 +422,14 @@ export interface McpTool {
 export interface McpServer {
   name: string;
   transport: string;
-  state: "connecting" | "ready" | "error" | "disabled";
+  state: "connecting" | "ready" | "error" | "disabled" | "idle";
   error: string;
   tools: McpTool[];
+  /** started only when the agent asks (Settings → MCP → Browser), "idle" until then */
+  lazy: boolean;
+  summary: string;
+  pid: number;
+  idle_minutes: number;
 }
 
 export interface RunArgs {
@@ -225,16 +444,24 @@ export interface RunArgs {
   use_tools: boolean;
   extra?: Record<string, unknown>;
   checkpoint_id?: string;
+  /** "plan": read-only tools, the plan is saved for approval */
+  mode?: "plan" | "ask";
+  run_mode?: RunMode;
 }
+
+/** Commands in Agent mode, as in Cursor: ask every time, run the allow list, or run everything. */
+export type RunMode = "ask" | "allowlist" | "auto";
 
 export type AgentEvent = { run_id: string } & (
   | { type: "delta"; kind: "content" | "reasoning"; text: string }
   | { type: "message"; message: Msg }
   | { type: "tool_progress"; name: string; chars: number }
   | { type: "tool_start"; call_id: string; name: string; args: unknown }
-  | { type: "permission"; call_id: string; name: string; args: unknown; preview?: FileChange | ShellPreview | null }
+  | { type: "permission"; call_id: string; name: string; args: unknown; preview?: PermPreview | null }
+  | { type: "ask"; call_id: string; question: string; options: string[] }
   | { type: "tool_result"; call_id: string; ok: boolean; output: string; ms?: number; change?: FileChange | null }
   | { type: "pruned"; call_ids: string[] }
+  | { type: "summarized"; message: Msg; keep_tail: number }
   | {
       type: "usage";
       tokens: number;
@@ -321,9 +548,18 @@ export interface EvalBatch {
   passed: number;
   total: number;
   cancelled: boolean;
+  /** whether the code map was on for this batch (missing in batches from older versions) */
+  code_map?: boolean;
   results: EvalResult[];
 }
 export interface EvalProgress { batch: string; index: number; total: number; scenario: string; status: "running" | "done"; result?: EvalResult }
+
+export interface ChatHit { id: string; title: string; updated: number; snippet: string }
+/** A colour theme published on Open VSX. `icon` is a data: URL or empty. */
+export interface CatalogEntry { id: string; name: string; publisher: string; description: string; downloads: number; version: string; download: string; icon: string }
+export interface CatalogPage { total: number; entries: CatalogEntry[] }
+/** An agent skill: a folder with a SKILL.md. `source`: built-in, installed (from Settings), personal (~/.agents/skills) or project. */
+export interface SkillInfo { name: string; description: string; dir: string; source: "built-in" | "installed" | "personal" | "project"; enabled: boolean }
 
 export const api = {
   settingsGet: () => invoke<Settings>("settings_get"),
@@ -332,6 +568,8 @@ export const api = {
   settingsPatch: (patch: Partial<Settings>) => invoke<Settings>("settings_patch", { patch }),
   chatList: () => invoke<ChatSummary[]>("chat_list"),
   chatLoad: (id: string) => invoke<Chat>("chat_load", { id }),
+  /** chats containing every word (title, messages, changed files), newest first */
+  chatSearch: (query: string) => invoke<ChatHit[]>("chat_search", { query }),
   chatSave: (id: string, chat: Chat) => invoke<void>("chat_save", { id, chat }),
   chatDelete: (id: string) => invoke<void>("chat_delete", { id }),
   chatRename: (id: string, title: string) => invoke<void>("chat_rename", { id, title }),
@@ -339,8 +577,33 @@ export const api = {
   modelsScan: () => invoke<ModelEntry[]>("models_scan"),
   engineStatus: () => invoke<EngineStatus>("engine_status"),
   engineLog: (lines = 150) => invoke<string[]>("engine_log", { lines }),
-  engineLoad: (modelId: string, engine?: string, ctx?: number) =>
-    invoke<void>("engine_load", { modelId, engine, ctx }),
+  /** `config` = this load's options; without it the model's remembered options (or the global settings) are used */
+  engineLoad: (modelId: string, engine?: string, config?: LoadConfig) =>
+    invoke<void>("engine_load", { modelId, engine, config }),
+  memInfo: () => invoke<MemInfo>("mem_info"),
+  /** which shell limits this platform really enforces */
+  sandboxCapabilities: () => invoke<SandboxCapabilities>("sandbox_capabilities"),
+  /** one search with this key (unsaved), or the saved one; resolves to a short report */
+  webTest: (key?: string) => invoke<string>("web_test", { key }),
+  llamaLatest: () => invoke<LlamaRelease>("llama_latest"),
+  llamaBuilds: () => invoke<LlamaBuild[]>("llama_builds"),
+  llamaInstall: (tag: string, variant: string, activate: boolean) => invoke<string>("llama_install", { tag, variant, activate }),
+  llamaRemove: (dir: string) => invoke<void>("llama_remove", { dir }),
+  llamaVersion: (server: string) => invoke<string>("llama_version", { server }),
+  polystrataLatest: () => invoke<PolyRelease>("polystrata_latest"),
+  polystrataInstalls: () => invoke<PolyInstall[]>("polystrata_installs"),
+  polystrataUpdate: (dir: string, tag: string) => invoke<void>("polystrata_update", { dir, tag }),
+  runtimeCancel: () => invoke<void>("runtime_cancel"),
+  /** frosted-glass window: let Windows blur the desktop behind the app; true when it is active */
+  /** "own" (the app's tint), "system" (Windows' backdrop) or "none" */
+  windowGlass: (on: boolean, opts: { ownTint?: boolean; color?: string; strength?: number } = {}) =>
+    invoke<"own" | "system" | "none">("window_glass", { on, ...opts }),
+  /** fresh: start PolyStrata's model store again, so it looks at the GPUs and RAM anew */
+  polyCatalog: (dir: string, fresh = false) => invoke<PolyCatalog>("poly_catalog", { dir, fresh }),
+  polyInstallPlan: (dir: string, args: PolyInstallArgs) => invoke<{ summary: string; plan: PolyPlan }>("poly_install_plan", { dir, args }),
+  polyInstallStart: (dir: string, args: PolyInstallArgs) => invoke<{ summary: string }>("poly_install_start", { dir, args }),
+  polyInstallStatus: (dir: string) => invoke<{ install: PolyJob | null; summary: string }>("poly_install_status", { dir }),
+  polyInstallCancel: (dir: string) => invoke<{ summary: string }>("poly_install_cancel", { dir }),
   engineUnload: () => invoke<void>("engine_unload"),
   hfSearch: (query: string) => invoke<HfModel[]>("hf_search", { query }),
   hfBrowse: (list: HfList) => invoke<HfModel[]>("hf_browse", { list }),
@@ -349,7 +612,15 @@ export const api = {
   hfCancel: (id: string) => invoke<void>("hf_cancel", { id }),
   providerModels: (baseUrl: string, apiKey: string) => invoke<string[]>("provider_models", { baseUrl, apiKey }),
   agentRun: (args: RunArgs) => invoke<void>("agent_run", { args }),
+  bgList: (chatId: string) => invoke<BgTask[]>("bg_list", { chatId }),
+  bgStop: (id: string) => invoke<string>("bg_stop", { id }),
+  /** ended tasks' results no run has given the model yet (each is handed out once) */
+  bgTake: (chatId: string) => invoke<Msg[]>("bg_take", { chatId }),
   agentCancel: (runId: string) => invoke<void>("agent_cancel", { runId }),
+  /** a note for a running run, read before its next step; rejects when the run has ended */
+  agentNudge: (runId: string, text: string) => invoke<void>("agent_nudge", { runId, text }),
+  /** the answer to a question the model asked with ask_user */
+  askReply: (callId: string, answer: string) => invoke<void>("ask_reply", { callId, answer }),
   permissionReply: (callId: string, chatId: string, tool: string, allow: boolean, scope: PermScope, workspace: string, prefix?: string) =>
     invoke<void>("permission_reply", { callId, chatId, tool, allow, always: scope === "chat", scope, workspace, prefix }),
   checkpointPlan: (chatId: string, ids: string[]) => invoke<PlanItem[]>("checkpoint_plan", { chatId, ids }),
@@ -367,14 +638,27 @@ export const api = {
   traceList: (limit?: number, chatId?: string) => invoke<RunSummary[]>("trace_list", { limit, chatId }),
   traceGet: (runId: string) => invoke<{ summary: RunSummary; events: TraceEvent[] }>("trace_get", { runId }),
   evalList: () => invoke<EvalScenario[]>("eval_list"),
-  evalRun: (ids?: string[]) => invoke<EvalBatch>("eval_run", { ids }),
+  /** codeMap: force the code map on/off for this batch; undefined follows the setting */
+  evalRun: (ids?: string[], codeMap?: boolean) => invoke<EvalBatch>("eval_run", { ids, codeMap }),
   evalCancel: () => invoke<void>("eval_cancel"),
   evalResults: (limit?: number) => invoke<EvalBatch[]>("eval_results", { limit }),
   mcpStatus: () => invoke<McpServer[]>("mcp_status"),
   mcpGetConfig: () => invoke<string>("mcp_get_config"),
   mcpSaveConfig: (text: string) => invoke<void>("mcp_save_config", { text }),
   mcpReload: () => invoke<void>("mcp_reload"),
+  mcpStop: (name: string) => invoke<void>("mcp_stop", { name }),
+  playwrightPreset: (headless: boolean, isolated: boolean) => invoke<Record<string, unknown>>("playwright_preset", { headless, isolated }),
   fsList: (path: string) => invoke<FsEntry[]>("fs_list", { path }),
+  /** workspace files matching letters in order ("eng" finds app/engine.py), best first */
+  fsFind: (query: string, limit?: number) => invoke<{ path: string; rel: string }[]>("fs_find", { query, limit }),
+  skillsList: (workspace: string) => invoke<SkillInfo[]>("skills_list", { workspace }),
+  /** names of the skills installed */
+  skillInstall: (url: string) => invoke<string[]>("skill_install", { url }),
+  skillRemove: (dir: string) => invoke<null>("skill_remove", { dir }),
+  skillReveal: (workspace: string, dir: string) => invoke<null>("skill_reveal", { workspace, dir }),
+  themeCatalog: (query: string, offset: number) => invoke<CatalogPage>("theme_catalog", { query, offset }),
+  /** The .vsix package's bytes */
+  themeDownload: (url: string) => invoke<ArrayBuffer>("theme_download", { url }),
   fsRead: (path: string) => invoke<Preview>("fs_read", { path }),
   fsOpen: (path: string) => invoke<OpenFile>("fs_open", { path }),
   fsSave: (path: string, text: string, expectedVersion?: string) => invoke<{ version: string }>("fs_save", { path, text, expectedVersion }),
@@ -390,7 +674,13 @@ export const onEvalProgress = (cb: (e: EvalProgress) => void) => listen<EvalProg
 export const onFsChanged = (cb: (paths: string[]) => void) => listen<string[]>("fs-changed", (e) => cb(e.payload));
 export const onLogBatch = (cb: (e: LogEntry[]) => void) => listen<LogEntry[]>("log-batch", (e) => cb(e.payload));
 export const onHfProgress =(cb: (e: HfProgress) => void) => listen<HfProgress>("hf-progress", (e) => cb(e.payload));
+export const onRuntimeProgress = (cb: (e: RuntimeProgress) => void) => listen<RuntimeProgress>("runtime-progress", (e) => cb(e.payload));
 export const onEvent = (name: string, cb: () => void) => listen(name, () => cb());
+export const onBgTask = (cb: (e: { chat_id: string; id: string; state: "running" | "done" }) => void) =>
+  listen<{ chat_id: string; id: string; state: "running" | "done" }>("bg-task", (e) => cb(e.payload));
+
+/** A background command the model started (run_shell with background=true). */
+export interface BgTask { id: string; command: string; running: boolean; exit_code: number | null; stopped: boolean; started_ms: number; secs: number; delivered: boolean }
 
 export function fmtBytes(n: number): string {
   if (n >= 1 << 30) return (n / 2 ** 30).toFixed(1) + " GB";

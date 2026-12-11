@@ -1,0 +1,126 @@
+// Memory estimates for loading a model, from the GGUF's shape and the memory this PC reports (no fixed sizes).
+import type { KvShape, MemInfo } from "./api";
+
+const GiB = 2 ** 30;
+
+/** Bytes per cached element for each KV cache type (block formats include their scales). */
+const KV_BYTES: Record<string, number> = {
+  f32: 4, f16: 2, bf16: 2, fp16: 2, q8_0: 34 / 32, q5_1: 24 / 32, q5_0: 22 / 32, q4_1: 20 / 32, q4_0: 18 / 32, iq4_nl: 18 / 32,
+  int8: 1.03, fp8: 1,
+};
+
+/** KV cache bytes for `ctx` tokens; null when the GGUF header didn't say enough. */
+export function kvBytes(kv: KvShape | undefined, ctx: number, typeK: string, typeV: string): number | null {
+  if (!kv || !kv.layers || !(kv.heads || kv.kv_heads)) return null;
+  const headDim = kv.heads ? kv.embd / kv.heads : 0;
+  const k = kv.key_len || headDim;
+  const v = kv.value_len || headDim;
+  if (!k || !v) return null;
+  const heads = kv.kv_heads || kv.heads;
+  // int8k: int8 keys, fp16 values
+  const bk = typeK === "int8k" ? 1.03 : KV_BYTES[typeK] ?? 2;
+  const bv = typeV === "int8k" ? 2 : KV_BYTES[typeV] ?? 2;
+  const full = kv.full_apps ?? 0;
+  const swa = kv.swa_apps ?? 0;
+  if (full + swa > 0) {
+    // sliding-window layers keep only the last swa_window tokens; looped layers are counted once per run
+    const sk = kv.swa_key_len || k;
+    const sv = kv.swa_value_len || v;
+    const win = Math.min(ctx, kv.swa_window || ctx);
+    return heads * (full * (k * bk + v * bv) * ctx + swa * (sk * bk + sv * bv) * win);
+  }
+  const layers = kv.full_attn_every > 1 ? Math.floor(kv.layers / kv.full_attn_every) : kv.layers;
+  return layers * heads * (k * bk + v * bv) * ctx;
+}
+
+export type Fit = "vram" | "ram" | "no" | "unknown";
+
+/** PolyStrata's working memory on the GPU beside the KV cache (buffers, the attention weights). */
+const POLY_WORK = 2 * GiB;
+
+/**
+ * Where a load ends up. llama.cpp: weights + KV + ~5% and 600 MB of buffers against free VRAM, then VRAM + RAM.
+ * PolyStrata streams experts from RAM/SSD, so only the KV cache and some working memory need VRAM.
+ */
+export function estimateFit(engine: string, weights: number, kv: number | null, mem: MemInfo | null): { fit: Fit; need: number } {
+  const kvb = kv ?? 0;
+  if (engine === "polystrata") {
+    const need = kvb + POLY_WORK;
+    if (!mem?.vram_total) return { fit: "unknown", need };
+    return { fit: need <= mem.vram_free ? "vram" : "no", need };
+  }
+  const need = weights * 1.05 + kvb + 600 * 2 ** 20;
+  if (!mem?.vram_total) return { fit: "unknown", need };
+  if (need <= mem.vram_free) return { fit: "vram", need };
+  if (need <= mem.vram_free + mem.ram_free) return { fit: "ram", need };
+  return { fit: "no", need };
+}
+
+/** Share of an MoE model's weights that are expert weights (the rest: attention, embeddings, shared parts). */
+const EXPERT_SHARE = 0.9;
+const BUFFERS = 600 * 2 ** 20;
+
+export interface LlamaLoad {
+  weights: number;
+  /** transformer layers in the file (0 = unknown) */
+  layers: number;
+  /** layers on the GPU; null = automatic (llama.cpp fits as many as free VRAM holds) */
+  gpuLayers: number | null;
+  /** MoE: layers whose expert weights stay on the CPU (--n-cpu-moe) */
+  cpuMoe: number;
+  moe: boolean;
+  kv: number | null;
+  /** false: the KV cache lives in system RAM */
+  kvOffload: boolean;
+  /** draft model for speculative decoding, fully on the GPU */
+  draft: number;
+}
+
+/**
+ * Where a llama.cpp load puts its memory: weights per layer split between GPU and CPU the way llama-server does
+ * (-ngl offloads the last layers, --n-cpu-moe keeps the experts of the first layers on the CPU), the KV cache with
+ * its layers unless offload is off, plus ~5% and 600 MB of buffers on the GPU.
+ */
+export function estimateLlama(p: LlamaLoad, mem: MemInfo | null): { fit: Fit; vram: number; ram: number } {
+  const kv = p.kv ?? 0;
+  const total = p.weights * 1.05 + kv + BUFFERS + p.draft;
+  if (p.gpuLayers == null || !p.layers) {
+    // automatic: as much on the GPU as fits
+    if (!mem?.vram_total) return { fit: "unknown", vram: total, ram: 0 };
+    const vram = Math.min(total, mem.vram_free);
+    const ram = total - vram;
+    return { fit: ram <= 0 ? "vram" : ram <= mem.ram_free ? "ram" : "no", vram, ram };
+  }
+  const L = p.layers;
+  const onGpu = Math.min(Math.max(p.gpuLayers, 0), L);
+  const perLayer = (p.weights * 1.05) / L;
+  const firstGpu = L - onGpu; // layers [firstGpu, L) are on the GPU
+  const cpuMoe = p.moe ? Math.min(Math.max(p.cpuMoe, 0), L) : 0;
+  const expertsBack = Math.max(0, cpuMoe - firstGpu) * perLayer * EXPERT_SHARE; // GPU layers whose experts stay on the CPU
+  let vram = onGpu * perLayer - expertsBack + (onGpu > 0 ? BUFFERS : 0) + p.draft;
+  const kvGpu = p.kvOffload ? (kv * onGpu) / L : 0;
+  vram += kvGpu;
+  const ram = p.weights * 1.05 - (onGpu * perLayer - expertsBack) + (kv - kvGpu);
+  if (!mem?.vram_total) return { fit: "unknown", vram, ram };
+  if (vram > mem.vram_free || ram > mem.ram_free) return { fit: "no", vram, ram };
+  return { fit: ram < 2 ** 28 ? "vram" : "ram", vram, ram };
+}
+
+/**
+ * PolyStrata keeps the experts that don't fit in free VRAM in RAM; what doesn't fit there either is read from the
+ * SSD on every token, which is much slower. Returns the RAM this model wants beside the free VRAM, or null when this
+ * PC's memory or the model's size is unknown.
+ */
+export function polyRamWanted(weights: number, kv: number | null, mem: MemInfo | null): number | null {
+  if (!weights || !mem?.ram_total || !mem.vram_total) return null;
+  return Math.max(0, weights + (kv ?? 0) + POLY_WORK - mem.vram_free);
+}
+
+/** A warning when free RAM can't hold what PolyStrata wants there; null when it can (or we can't tell). */
+export function polyRamWarning(weights: number, kv: number | null, mem: MemInfo | null): string | null {
+  const want = polyRamWanted(weights, kv, mem);
+  if (want == null || !mem || mem.ram_free >= want) return null;
+  const gb = (n: number) => (n / GiB).toFixed(1);
+  return `This model wants about ${gb(want)} GB of RAM beside the free VRAM, but only ${gb(mem.ram_free)} GB is free. `
+    + "The rest is read from the disk, which is slower; close other apps for full speed.";
+}

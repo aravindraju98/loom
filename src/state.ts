@@ -1,6 +1,12 @@
-import { signal, computed } from "@preact/signals";
-import { api, onAgentEvent, onEvent, onHfProgress, onLogBatch } from "./api";
-import type { HfProgress, Chat, ChatSummary, EngineStatus, FileChange, LogEntry, McpServer, ModelEntry, Msg, PermScope, Settings, ShellPreview, AgentEvent, Usage } from "./api";
+import { signal, computed, effect } from "@preact/signals";
+import { api, onAgentEvent, onBgTask, onEvent, onHfProgress, onLogBatch } from "./api";
+import type { BgTask, HfProgress, LoadConfig, Chat, ChatSummary, EngineStatus, FileChange, LogEntry, McpServer, ModelEntry, Msg, PermPreview, PermScope, RunMode, Settings, ShellPreview, AgentEvent, Usage } from "./api";
+import { polyRamWarning } from "./memfit";
+import { isImageFile, MAX_FILE_BYTES, MAX_IMAGES, readImageFile } from "./images";
+import { wantsPlan } from "./planIntent";
+import { loadThinking, saveThinking, type Thinking, thinkingExtra } from "./reasoningEffort";
+import { customVars, zoomOf } from "./themeCustom";
+import { ensureLens } from "./liquidLens";
 
 /* ---------- logs ---------- */
 
@@ -59,7 +65,9 @@ export const loadError = signal("");
 
 export const runId = signal<string | null>(null);
 export const live = signal({ content: "", reasoning: "" });
-export const pending = signal<{ call_id: string; name: string; args: unknown; preview?: FileChange | ShellPreview | null } | null>(null);
+export const pending = signal<{ call_id: string; name: string; args: unknown; preview?: PermPreview | null } | null>(null);
+/** a question the model asked with ask_user: the run waits for the answer */
+export const asking = signal<{ call_id: string; question: string; options: string[] } | null>(null);
 /** checkpoint id -> number of files the agent changed while answering that message */
 export const touched = signal<Record<string, number>>({});
 /** the restore dialog: which user message (index) to go back to */
@@ -67,6 +75,16 @@ export const restoreReq = signal<{ index: number; edit?: boolean } | null>(null)
 /** text placed in the composer (e.g. when editing an earlier message) */
 export const draft = signal("");
 export const runError = signal("");
+/** a run that paused instead of finishing: at the step limit, or after several failed steps in a row */
+export const paused = signal<{ chatId: string; reason: "max_turns" | "stuck"; steps: number } | null>(null);
+
+/** Carry on from a pause: the model picks up where it stopped (its context is still cached, so this is cheap). */
+export async function continueRun() {
+  const p = paused.value;
+  paused.value = null;
+  if (!p) return;
+  await send(p.reason === "stuck" ? "Continue, but try a different approach: the last steps kept failing." : "Continue where you stopped.");
+}
 /** a tool call the model is currently generating (can take minutes for big files) */
 export const toolProgress = signal<{ name: string; chars: number; since: number } | null>(null);
 export const lastUsage = signal<Usage | null>(null);
@@ -77,7 +95,7 @@ export const runningTool = signal<{ call_id: string; name: string; since: number
 export const useTools = signal(true);
 export const attachments = signal<string[]>([]);
 export const settingsOpen = signal(false);
-export type SettingsSection = "models" | "download" | "server" | "mcp" | "agent" | "permissions" | "logs";
+export type SettingsSection = "models" | "download" | "runtimes" | "server" | "mcp" | "skills" | "appearance" | "agent" | "permissions" | "logs";
 /** which page of the Settings view is shown */
 export const settingsSection = signal<SettingsSection>("models");
 
@@ -90,8 +108,82 @@ export const downloads = signal<Record<string, HfProgress>>({});
 
 export const busy = computed(() => runId.value !== null);
 
-/** reasoning models (Qwen3, DeepSeek-R1 distills…): "auto" leaves the model's default */
-export const thinking = signal<"auto" | "on" | "off">("auto");
+/** reasoning models (Qwen3, DeepSeek-R1 distills…): "auto" leaves the model's default; low/medium/high are effort levels (reasoningEffort.ts). Remembered. */
+export const thinking = signal<Thinking>(loadThinking());
+thinking.subscribe(saveThinking);
+
+/**
+ * How the agent works on a message.
+ * agent: edits files in the workspace; commands and deletes wait for your approval, unless the
+ *        "run without asking" setting is on (the default mode).
+ * ask:   read-only: answers questions and explains, changes nothing.
+ * plan:  read-only tools; the answer is a plan, and Build carries it out in agent mode.
+ * Asking for a plan in agent mode makes a plan first (see planIntent.ts).
+ */
+export type AgentMode = "agent" | "ask" | "plan";
+const modeChoice = signal<AgentMode | null>(null);
+export const agentMode = computed<AgentMode>(() => modeChoice.value ?? "agent");
+export const setAgentMode = (m: AgentMode) => (modeChoice.value = m);
+const runModeChoice = signal<RunMode | null>(null);
+/** Auto-run for commands: what you picked under the message box, else the setting. */
+export const autoRun = computed<RunMode>(() => {
+  const s = settings.value;
+  return runModeChoice.value ?? (s?.run_mode || (s?.auto_approve ? "auto" : "allowlist"));
+});
+export const setAutoRun = (m: RunMode) => (runModeChoice.value = m);
+/** Pictures attached to the message being written (data URLs). */
+export const imageAttachments = signal<string[]>([]);
+
+/** Add pictures from a file picker or the clipboard: shrunk, at most MAX_IMAGES per message. */
+export async function addImages(files: File[]) {
+  const imgs = files.filter(isImageFile);
+  if (files.length && !imgs.length) {
+    toast("Only pictures can be attached here", "info");
+    return;
+  }
+  for (const f of imgs) {
+    if (imageAttachments.value.length >= MAX_IMAGES) {
+      toast(`At most ${MAX_IMAGES} pictures per message`, "info");
+      break;
+    }
+    if (f.size > MAX_FILE_BYTES) {
+      toast(`${f.name || "That picture"} is over 25 MB`, "error");
+      continue;
+    }
+    try {
+      const url = await readImageFile(f);
+      imageAttachments.value = [...imageAttachments.value, url];
+    } catch (e) {
+      toast(`Could not read ${f.name || "the picture"}: ${errText(e)}`, "error");
+    }
+  }
+}
+
+export const removeImage = (i: number) => (imageAttachments.value = imageAttachments.value.filter((_, j) => j !== i));
+
+export const NO_VISION = "The loaded model can't read pictures. Load one with an image projector, or turn Vision on in its load options.";
+
+/** The chat whose last answer is a plan waiting for approval. */
+export const planReady = signal<string | null>(null);
+/** Ask the editor to open this file (the plan document the model just saved). */
+export const planOpenRequest = signal<string | null>(null);
+/** Set by the editor: save the open plan file if it has unsaved edits (so the model reads the edited version). */
+export const planSaveHook: { fn: ((path: string) => Promise<boolean>) | null } = { fn: null };
+let runMode: AgentMode = "agent";
+
+export interface PendingPlan { callId: string; title: string; path: string; rel: string }
+
+/** The plan waiting for approval: the latest submitted plan, until the user has answered or approved it. */
+export const pendingPlan = computed<PendingPlan | null>(() => {
+  const ms = chat.value.messages;
+  for (let i = ms.length - 1; i >= 0; i--) {
+    const m = ms[i];
+    if (m.role === "user") return null;
+    const d = m.role === "tool" ? m.ui?.plan_doc : undefined;
+    if (d) return d.state ? null : { callId: m.tool_call_id ?? "", title: d.title, path: d.path, rel: d.rel };
+  }
+  return null;
+});
 /** sidebar search */
 export const chatFilter = signal("");
 
@@ -137,17 +229,42 @@ export async function renameChat(id: string, title: string) {
   }
 }
 
-/** The conversation as Markdown: prompts, answers, and one line per tool call. */
+/** The argument that says what a tool call did (its command, file, pattern…), on one short line. */
+export function mainArg(argsJson: string): string {
+  let a: Record<string, unknown>;
+  try {
+    a = JSON.parse(argsJson || "{}");
+  } catch {
+    return "";
+  }
+  if (!a || typeof a !== "object") return "";
+  const v = ["command", "path", "pattern", "query", "url", "name", "id", "from", "action"].map((k) => a[k]).find((x) => typeof x === "string" && x.trim());
+  if (typeof v !== "string") return "";
+  const one = v.replace(/\s+/g, " ").trim();
+  const bg = a.background === true ? " (background)" : "";
+  return (one.length > 120 ? one.slice(0, 117) + "…" : one) + bg;
+}
+
+/** The conversation as Markdown: prompts, answers, and one line per tool call (what it did, and why it failed). */
 export function chatMarkdown(c: Chat): string {
   const out: string[] = [`# ${c.title}`, ""];
   for (const m of c.messages) {
-    if (m.role === "user") out.push("## You", "", stripAttachments(m.content ?? ""), "");
+    if (m.role === "user" && m.ui?.notice) {
+      const first = (m.content ?? "").split("\n").filter((l) => l.trim())[m.ui.notice === "bg" ? 1 : 0] ?? "";
+      out.push(`> _App note: ${first.replace(/^\[|\]$/g, "")}_`, "");
+    } else if (m.role === "user") {
+      out.push("## You", "", stripAttachments(m.content ?? ""), "");
+      const n = m.ui?.images?.length ?? 0;
+      if (n) out.push(`_(${n} picture${n > 1 ? "s" : ""} attached)_`, "");
+    }
     else if (m.role === "assistant") {
       if (m.content) out.push("## Assistant", "", m.content, "");
       for (const tc of m.tool_calls ?? []) {
         const res = c.messages.find((x) => x.role === "tool" && x.tool_call_id === tc.id);
         const ch = res?.ui?.change;
-        out.push(`> \`${tc.function.name}\`${ch ? ` ${ch.path} (+${ch.added ?? 0} −${ch.removed ?? 0})` : ""}${res?.ui?.ok === false ? " — failed" : ""}`, "");
+        const arg = ch ? "" : mainArg(tc.function.arguments);
+        const why = res?.ui?.ok === false ? (res.content ?? "").split("\n")[0].slice(0, 140) : "";
+        out.push(`> \`${tc.function.name}\`${ch ? ` ${ch.path} (+${ch.added ?? 0} −${ch.removed ?? 0})` : arg ? ` ${arg.replace(/`/g, "'")}` : ""}${res?.ui?.ok === false ? ` — failed${why ? `: ${why}` : ""}` : ""}`, "");
       }
     }
   }
@@ -159,16 +276,23 @@ export async function regenerate() {
   if (busy.value) return;
   const ms = chat.value.messages;
   let idx = -1;
-  for (let i = ms.length - 1; i >= 0; i--) if (ms[i].role === "user") { idx = i; break; }
+  // the last request: not a note the app added (instructions changed, a background command ended)
+  for (let i = ms.length - 1; i >= 0; i--) if (ms[i].role === "user" && !ms[i].ui?.notice) { idx = i; break; }
   if (idx < 0) return;
   const text = stripAttachments(ms[idx].content ?? "");
   const atts = ms[idx].ui?.attachments ?? [];
+  const imgs = ms[idx].ui?.images ?? [];
+  if (imgs.length && engine.value.vision === false) {
+    toast(NO_VISION, "error");
+    return;
+  }
   chat.value = {
     ...chat.value,
     messages: ms.slice(0, idx),
     branches: [...(chat.value.branches ?? []), { at: idx, created: Date.now(), messages: ms.slice(idx) }],
   };
   attachments.value = atts;
+  imageAttachments.value = imgs;
   await send(text);
 }
 
@@ -232,10 +356,19 @@ export async function refreshMcp() {
   mcp.value = await api.mcpStatus();
 }
 
-export async function loadModel(id: string, eng?: string) {
+/** Load a model. Without `cfg`, the options remembered for it (or the global settings) are used. */
+export async function loadModel(id: string, eng?: string, cfg?: LoadConfig) {
   loadError.value = "";
+  const m = models.value.find((x) => x.id === id);
+  if ((eng ?? m?.engine) === "polystrata" && m) {
+    // PolyStrata keeps the experts that don't fit in VRAM in RAM; short of RAM, it reads them from the disk
+    void api.memInfo().then((mem) => {
+      const warn = polyRamWarning(m.size_bytes, null, mem);
+      if (warn) toast(warn, "info");
+    }).catch(() => {});
+  }
   try {
-    await api.engineLoad(id, eng, settings.value?.ctx);
+    await api.engineLoad(id, eng, cfg);
   } catch (e) {
     loadError.value = String(e);
   } finally {
@@ -319,6 +452,7 @@ export async function restoreTo(index: number, opts: { files: boolean; conversat
       updated: Date.now(),
     };
     draft.value = stripAttachments(target.content ?? "");
+    imageAttachments.value = target.ui?.images ?? [];
     runError.value = "";
     await persist();
   }
@@ -407,9 +541,15 @@ function pushMsg(m: Msg) {
   chat.value = { ...chat.value, messages: [...chat.value.messages, m], updated: Date.now() };
 }
 
-export async function send(text: string) {
+/** `ui` adds display hints to the message (e.g. that it approves a plan); the model sees only the text. */
+export async function send(text: string, ui?: Msg["ui"]) {
   const s = settings.value;
-  if (!s || busy.value || !text.trim()) return;
+  const imgs = imageAttachments.value;
+  if (!s || busy.value || (!text.trim() && !imgs.length)) return;
+  if (imgs.length && engine.value.vision === false) {
+    toast(NO_VISION, "error");
+    return;
+  }
   let body = text.trim();
   const atts = attachments.value;
   if (atts.length) {
@@ -427,17 +567,30 @@ export async function send(text: string) {
   }
   const first = chat.value.messages.length === 0;
   const checkpoint_id = uid();
-  pushMsg({ role: "user", content: body, ui: { checkpoint_id, ...(atts.length ? { attachments: atts } : {}) } });
-  if (first) chat.value = { ...chat.value, title: text.trim().slice(0, 48) };
+  paused.value = null;
+  pushMsg({ role: "user", content: body, ui: { ...ui, checkpoint_id, ...(atts.length ? { attachments: atts } : {}), ...(imgs.length ? { images: imgs } : {}) } });
+  if (first) chat.value = { ...chat.value, title: text.trim().slice(0, 48) || "Picture" };
   attachments.value = [];
+  imageAttachments.value = [];
   await persist();
+  await startRun(text, checkpoint_id);
+}
 
+/** Start a run on the chat as it is (its last message is the one to answer). */
+async function startRun(text: string, checkpoint_id: string, detectPlan = true) {
+  const s = settings.value;
+  if (!s) return;
   const id = uid();
   runId.value = id;
   live.value = { content: "", reasoning: "" };
   runError.value = "";
-  runStatus.value = "Reading prompt…";
   pending.value = null;
+  asking.value = null;
+  planReady.value = null;
+  // asking for a plan makes a plan, whichever mode is selected; the selected mode applies once it is approved
+  runMode = detectPlan && agentMode.value === "agent" && wantsPlan(text) ? "plan" : agentMode.value;
+  runStatus.value = runMode === "plan" ? "Planning…" : "Reading prompt…";
+  const commands = autoRun.value;
   try {
     await api.agentRun({
       run_id: id,
@@ -447,11 +600,13 @@ export async function send(text: string) {
       system_prompt: s.system_prompt,
       temperature: s.temperature,
       max_turns: s.max_turns,
-      auto_approve: s.auto_approve,
+      auto_approve: runMode === "agent" && commands === "auto",
+      run_mode: commands,
+      mode: runMode === "agent" ? undefined : runMode,
       use_tools: useTools.value,
       checkpoint_id,
-      // chat-template switch understood by llama.cpp (--jinja) for Qwen3-style reasoning models
-      extra: thinking.value !== "auto" && engine.value.engine !== "openai" ? { chat_template_kwargs: { enable_thinking: thinking.value === "on" } } : undefined,
+      // the template switch and effort fields the engine in use reads (reasoningEffort.ts)
+      extra: thinkingExtra(thinking.value, engine.value.engine),
     });
   } catch (e) {
     runError.value = errText(e);
@@ -460,8 +615,178 @@ export async function send(text: string) {
   }
 }
 
+/* ---------- background commands ---------- */
+
+/** The current chat's background commands (run_shell with background=true). */
+export const bgTasks = signal<BgTask[]>([]);
+
+export async function refreshBg() {
+  const id = chat.value.id;
+  try {
+    bgTasks.value = id ? await api.bgList(id) : [];
+  } catch {
+    bgTasks.value = [];
+  }
+}
+
+/**
+ * Results of background commands that ended while nothing ran in this chat (a run going on reads them itself): they
+ * go into the chat, and the model gets a turn to act on them when that is on (Settings → Agent) and a model is ready.
+ */
+export async function takeBgNotes() {
+  const c = chat.value;
+  if (!c.id || busy.value) return;
+  let notes: Msg[] = [];
+  try {
+    notes = await api.bgTake(c.id);
+  } catch {
+    return;
+  }
+  if (!notes.length || chat.value.id !== c.id) return;
+  const auto = settings.value?.bg_autorun !== false && engine.value.state === "ready" && !busy.value;
+  const last = notes[notes.length - 1];
+  for (const n of auto ? notes.slice(0, -1) : notes) pushMsg(n);
+  if (!auto) {
+    await persist();
+    toast("A background command finished. Its result is in the chat.", "info");
+    return;
+  }
+  const checkpoint_id = uid();
+  pushMsg({ ...last, ui: { ...last.ui, checkpoint_id } });
+  await persist();
+  await startRun(last.content ?? "", checkpoint_id, false);
+}
+
+export async function stopBg(id: string) {
+  try {
+    await api.bgStop(id);
+  } catch (e) {
+    toast(errText(e), "error");
+  }
+  await refreshBg();
+}
+
+// another chat: its own background commands
+const chatIdNow = computed(() => chat.value.id);
+effect(() => {
+  void chatIdNow.value;
+  void refreshBg().then(takeBgNotes);
+});
+
+/**
+ * Steer the running model: the note is read before its next step, without stopping the run. If the run has
+ * just ended, the note is sent as a normal message instead.
+ */
+export async function nudge(text: string): Promise<boolean> {
+  const t = text.trim();
+  const id = runId.value;
+  if (!t) return false;
+  if (!id) {
+    await send(t);
+    return true;
+  }
+  try {
+    await api.agentNudge(id, t);
+    toast("Noted. The model reads it before its next step.", "info");
+    return true;
+  } catch (e) {
+    toast(`Could not send the note: ${errText(e)}`, "error");
+    return false;
+  }
+}
+
+/** Files the agent changed while answering the latest request (nudges belong to it), newest change last. */
+export interface RunChange { path: string; kind: FileChange["kind"]; added: number; removed: number }
+export const lastRunChanges = computed((): { index: number; files: RunChange[] } => {
+  const ms = chat.value.messages;
+  let index = -1;
+  for (let i = ms.length - 1; i >= 0; i--) if (ms[i].role === "user" && !ms[i].ui?.nudge) { index = i; break; }
+  const by = new Map<string, RunChange>();
+  for (const m of ms.slice(index + 1)) {
+    const c = m.role === "tool" && m.ui?.ok !== false ? m.ui?.change : undefined;
+    if (!c) continue;
+    const path = c.kind === "move" ? c.path.split(" → ").pop()! : c.path;
+    const prev = by.get(path.toLowerCase());
+    by.delete(path.toLowerCase());
+    by.set(path.toLowerCase(), { path, kind: prev?.kind === "create" ? "create" : c.kind, added: (prev?.added ?? 0) + (c.added ?? 0), removed: (prev?.removed ?? 0) + (c.removed ?? 0) });
+  }
+  return { index, files: [...by.values()] };
+});
+
+/* ---------- telling you when a run needs you ---------- */
+
+/** A Windows notification and a taskbar flash, only when you are not looking at the app. */
+export async function notifyUser(title: string, body: string) {
+  if (document.hasFocus() && document.visibilityState === "visible") return;
+  if (settings.value?.notify === false) return;
+  try {
+    const { getCurrentWindow, UserAttentionType } = await import("@tauri-apps/api/window");
+    await getCurrentWindow().requestUserAttention(UserAttentionType.Informational);
+  } catch {
+    /* browser preview */
+  }
+  try {
+    const n = await import("@tauri-apps/plugin-notification");
+    let ok = await n.isPermissionGranted();
+    if (!ok) ok = (await n.requestPermission()) === "granted";
+    if (ok) n.sendNotification({ title, body });
+  } catch {
+    /* browser preview, or notifications are off in Windows */
+  }
+}
+
+/** Build: carry the plan out in agent mode with everything inside the workspace running without prompts. */
+function buildMode() {
+  setAgentMode("agent");
+  setAutoRun("auto");
+}
+
+export async function approvePlan() {
+  planReady.value = null;
+  buildMode();
+  await send("The plan is approved. Build it.", { approval: { mode: "build" } });
+}
+
+/** Build the plan in the editor. The plan file is saved first (the model reads it, edits included), and the message names it. */
+export async function approvePlanDoc() {
+  const d = pendingPlan.value;
+  if (!d || busy.value) return;
+  if (engine.value.state !== "ready") {
+    toast("Load a model first.", "error");
+    return;
+  }
+  if (planSaveHook.fn && !(await planSaveHook.fn(d.path))) {
+    toast("The plan has unsaved changes that could not be saved. Save it (Ctrl+S) and try again.", "error");
+    return;
+  }
+  chat.value = {
+    ...chat.value,
+    messages: chat.value.messages.map((m) =>
+      m.role === "tool" && m.tool_call_id === d.callId && m.ui?.plan_doc ? { ...m, ui: { ...m.ui, plan_doc: { ...m.ui.plan_doc, state: "build" } } } : m,
+    ),
+  };
+  planReady.value = null;
+  buildMode();
+  await send(`The plan is approved: ${d.rel}. Read the plan file first (I may have edited it), then build it.`, {
+    approval: { mode: "build", title: d.title, path: d.path, rel: d.rel },
+  });
+}
+
 export async function stop() {
   if (runId.value) await api.agentCancel(runId.value);
+}
+
+/** Answer the model's question (an option, or your own words). */
+export async function answerAsk(text: string) {
+  const a = asking.value;
+  const answer = text.trim();
+  if (!a || !answer) return;
+  asking.value = null;
+  try {
+    await api.askReply(a.call_id, answer);
+  } catch (e) {
+    toast(errText(e), "error");
+  }
 }
 
 export async function answerPermission(allow: boolean, scope: PermScope = "once") {
@@ -489,7 +814,8 @@ export function friendlyError(msg: string): string {
 
 let usageForTurn: Usage | null = null;
 
-function onAgent(e: AgentEvent) {
+/** One event of a running agent (exported for the tests). */
+export function onAgent(e: AgentEvent) {
   if (e.run_id !== runId.value) return;
   switch (e.type) {
     case "delta":
@@ -517,6 +843,7 @@ function onAgent(e: AgentEvent) {
     case "message": {
       toolProgress.value = null;
       const m = e.message;
+      if (m.role === "tool" && m.ui?.plan_doc?.path) planOpenRequest.value = m.ui.plan_doc.path;
       if (m.role === "assistant" && usageForTurn) {
         const u = usageForTurn;
         m.ui = {
@@ -547,6 +874,11 @@ function onAgent(e: AgentEvent) {
       break;
     case "permission":
       pending.value = { call_id: e.call_id, name: e.name, args: e.args, preview: e.preview };
+      void notifyUser("Harness needs your approval", `${e.name}: ${chat.value.title || "chat"}`);
+      break;
+    case "ask":
+      asking.value = { call_id: e.call_id, question: e.question, options: e.options ?? [] };
+      void notifyUser("Harness has a question", `${chat.value.title || "chat"}: ${e.question.slice(0, 100)}`);
       break;
     case "pruned": {
       const ids = new Set(e.call_ids);
@@ -558,15 +890,33 @@ function onAgent(e: AgentEvent) {
       };
       break;
     }
+    case "summarized": {
+      // the backend inserted the summary before its last `keep_tail` messages; mirror that
+      const ms = chat.value.messages;
+      const at = Math.max(0, ms.length - e.keep_tail);
+      chat.value = { ...chat.value, messages: [...ms.slice(0, at), e.message, ...ms.slice(at)] };
+      break;
+    }
     case "tool_result":
       if (pending.value?.call_id === e.call_id) pending.value = null;
+      if (asking.value?.call_id === e.call_id) asking.value = null;
       break;
     case "error":
       runError.value = friendlyError(e.message);
+      void notifyUser("Harness: the run failed", runError.value.slice(0, 160));
       finish();
       break;
     case "done":
-      if (e.reason === "max_turns") runError.value = "Stopped: reached the maximum number of tool turns. Send a message to continue.";
+      if (e.reason !== "cancelled") {
+        const n = lastRunChanges.value.files.length;
+        void notifyUser(
+          e.reason === "plan" ? "Harness: plan ready" : "Harness: done",
+          `${chat.value.title || "Chat"}${n ? ` · ${n} file${n === 1 ? "" : "s"} changed` : ""}`,
+        );
+      }
+      // answered in text instead of submitting a plan
+      if (runMode === "plan" && e.reason === "done") planReady.value = chat.value.id;
+      if (e.reason === "max_turns" || e.reason === "stuck") paused.value = { chatId: chat.value.id, reason: e.reason, steps: settings.value?.max_turns ?? 0 };
       else if (e.reason === "length") runError.value = "The reply hit the output length limit and was cut off.";
       finish();
       break;
@@ -579,12 +929,132 @@ function finish() {
   runningTool.value = null;
   runStatus.value = "";
   pending.value = null;
+  asking.value = null;
   usageForTurn = null;
   live.value = { content: "", reasoning: "" };
-  void persist().then(refreshTouched);
+  // a background command may have ended while this run was finishing
+  void persist().then(refreshTouched).then(refreshBg).then(takeBgNotes);
+}
+
+/* ---------- theme ---------- */
+
+/** The palette to show: "system" follows the OS light/dark preference. Unknown values fall back to graphite. */
+const THEMES = ["glass", "liquid", "graphite", "classic", "light", "dusk", "mist", "hearth", "paper"] as const;
+export type ResolvedTheme = (typeof THEMES)[number];
+
+export function resolveTheme(theme: string | undefined, prefersLight: boolean): ResolvedTheme {
+  // follow Windows' light/dark setting, switching between a pair
+  if (theme === "system") return prefersLight ? "light" : "graphite";
+  if (theme === "system-soft-cool") return prefersLight ? "mist" : "dusk";
+  if (theme === "system-soft-warm") return prefersLight ? "paper" : "hearth";
+  return (THEMES as readonly string[]).includes(theme ?? "") ? (theme as ResolvedTheme) : "graphite";
+}
+
+/** The tint opacity (0 to 0.9) from the setting; 55 percent when unset. */
+export function glassTint(percent: number | undefined): number {
+  const p = typeof percent === "number" && Number.isFinite(percent) ? percent : 55;
+  return Math.min(90, Math.max(0, Math.round(p))) / 100;
+}
+
+/** "#rrggbb" as "r, g, b" for CSS rgba(); dark grey when it doesn't parse. */
+export function hexRgb(hex: string | undefined): string {
+  const m = /^#?([0-9a-f]{6})$/i.exec((hex ?? "").trim());
+  const n = m ? parseInt(m[1], 16) : 0x0a0b0e;
+  return `${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}`;
+}
+
+/** what was last asked of Windows ("" = glass off) */
+let windowGlassKey = "";
+
+/**
+ * The Dark glass theme needs a see-through window: ask Windows for the blur-behind effect, and tell the stylesheet
+ * (<html data-os-glass>) whether it is really on, so it can paint its own backdrop when it is not (browser preview,
+ * an older Windows).
+ */
+async function syncWindowGlass(root: HTMLElement, want: boolean, opts: { ownTint: boolean; color: string; strength: number }) {
+  const key = want ? JSON.stringify(opts) : "";
+  if (key === windowGlassKey) return;
+  const wasOn = windowGlassKey !== "";
+  windowGlassKey = key;
+  if (!want && !wasOn) return;
+  // while Windows is asked, show a plain tint rather than the stand-in wallpaper, so the look doesn't flip twice
+  if (want && !wasOn && root.dataset.osGlass !== "on") root.dataset.osGlass = "pending";
+  let mode: "own" | "system" | "none" = "none";
+  try {
+    mode = await api.windowGlass(want, opts);
+  } catch (e) {
+    if (want) console.warn("blur-behind effect not available:", e);
+  }
+  if (windowGlassKey !== key) return; // changed again meanwhile
+  if (want) {
+    root.dataset.osGlass = mode === "none" ? "off" : "on";
+    // with its own tint the compositor already colours the glass; the page adds none on top
+    root.dataset.glassTint = mode;
+  } else {
+    delete root.dataset.osGlass;
+    delete root.dataset.glassTint;
+  }
+}
+
+/** Keep <html data-theme> in step with the setting (and with the OS, for "system"). */
+/** Variables set from your theme changes last time, so a removed change goes back to the theme's value. */
+const customApplied = new WeakMap<HTMLElement, string[]>();
+
+/** Put your changes to the current theme on <html> (and take off the ones you removed). Also used for live preview. */
+export function applyCustomTheme(root: HTMLElement, custom: Record<string, string> | undefined) {
+  const vars = customVars(custom);
+  for (const k of customApplied.get(root) ?? []) if (!(k in vars)) root.style.removeProperty(k);
+  for (const [k, v] of Object.entries(vars)) root.style.setProperty(k, v);
+  customApplied.set(root, Object.keys(vars));
+  const z = zoomOf(custom);
+  if (z === 1) root.style.removeProperty("zoom");
+  else root.style.setProperty("zoom", String(z));
+}
+
+/** Liquid glass's own tint: a neutral blue-grey that keeps the glass clear; only its strength is yours. */
+export const LIQUID_TINT_COLOR = "#14161c";
+
+/**
+ * The glass for a theme: Windows always draws the blur (its own backdrop: on Windows 11 it ignores any tint asked of
+ * it), and the page lays the tint over it, so the colour and strength always take effect. Frosted glass: your tint
+ * colour and strength. Liquid glass: its own neutral tint at its own strength (liquid_tint), so a value set for
+ * Frosted glass doesn't carry over.
+ */
+export function glassOf(theme: string, s: Partial<Settings> | null | undefined): { ownTint: boolean; color: string; strength: number } {
+  if (theme === "liquid") return { ownTint: false, color: LIQUID_TINT_COLOR, strength: Math.round(glassTint(s?.liquid_tint ?? 30) * 100) };
+  return { ownTint: false, color: s?.glass_color || "#0a0b0e", strength: Math.round(glassTint(s?.glass_tint) * 100) };
+}
+
+/** Background colours of the Customize list that the glass themes leave out: solid ones would end the see-through look. */
+export const GLASS_SKIPS = new Set(["bg", "surface", "surface-2", "surface-3", "bar", "user-bubble", "code-bg"]);
+
+/** Your changes for a theme, without the ones the theme doesn't take. */
+export function customFor(theme: string, custom: Record<string, string> | undefined): Record<string, string> | undefined {
+  if (!custom || (theme !== "glass" && theme !== "liquid")) return custom;
+  return Object.fromEntries(Object.entries(custom).filter(([k]) => !GLASS_SKIPS.has(k)));
+}
+
+export function watchTheme(root: HTMLElement = document.documentElement) {
+  const mq = typeof matchMedia === "function" ? matchMedia("(prefers-color-scheme: light)") : null;
+  const apply = () => {
+    const theme = resolveTheme(settings.value?.theme, mq?.matches ?? false);
+    root.dataset.theme = theme;
+    const s = settings.value;
+    applyCustomTheme(root, customFor(theme, s?.theme_custom?.[theme]));
+    const g = glassOf(theme, s);
+    root.style.setProperty("--glass-tint", String(g.strength / 100));
+    root.style.setProperty("--glass-rgb", hexRgb(g.color));
+    // Liquid glass bends what is under its floating pieces near their edges (Settings → Appearance can turn it off)
+    root.dataset.refract = s?.glass_refract === false ? "off" : "on";
+    if (theme === "liquid" && typeof document !== "undefined" && document.body) ensureLens();
+    void syncWindowGlass(root, theme === "glass" || theme === "liquid", g);
+  };
+  mq?.addEventListener?.("change", apply);
+  return effect(apply);
 }
 
 export async function initState() {
+  watchTheme();
   try {
     await refreshSettings();
   } catch (e) {
@@ -605,6 +1075,11 @@ export async function initState() {
   });
   await onEvent("engine-changed", () => void refreshEngine());
   await onEvent("mcp-changed", () => void refreshMcp());
+  await onBgTask((e) => {
+    if (e.chat_id !== chat.value.id) return;
+    void refreshBg();
+    if (e.state === "done") void takeBgNotes();
+  });
   // engine state changes while loading are pushed; poll as a safety net
   setInterval(() => void refreshEngine(), 5000);
 }

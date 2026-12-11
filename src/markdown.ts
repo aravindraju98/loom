@@ -51,6 +51,11 @@ DOMPurify.addHook("afterSanitizeAttributes", (node) => {
   if (node.tagName === "A") node.setAttribute("rel", "noreferrer noopener");
 });
 
+/** HTML from an untrusted source (e.g. a notebook output), cleaned the same way as model output. */
+export function sanitizeHtml(html: string): string {
+  return DOMPurify.sanitize(html, { FORBID_TAGS: ["style", "form", "input", "button", "iframe", "object", "embed", "script"] });
+}
+
 export function md(src: string): string {
   const html = marked.parse(normalizeMath(src ?? ""), { async: false }) as string;
   const clean = DOMPurify.sanitize(html, { ADD_ATTR: ["target"], FORBID_TAGS: ["style", "form", "input", "button", "iframe", "object", "embed"] });

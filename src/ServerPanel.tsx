@@ -89,12 +89,12 @@ export function ServerPanel() {
         </label>
         <label>KV cache K
           <select value={s.cache_type_k} onChange={(e) => set("cache_type_k", txt(e))}>
-            {["", "f16", "bf16", "q8_0", "q5_0", "q4_0"].map((t) => <option value={t}>{t || "default"}</option>)}
+            {["", "f16", "bf16", "q8_0", "q5_0", "q4_0"].map((t) => <option value={t}>{t || "default (q8_0)"}</option>)}
           </select>
         </label>
         <label>KV cache V
           <select value={s.cache_type_v} onChange={(e) => set("cache_type_v", txt(e))}>
-            {["", "f16", "bf16", "q8_0", "q5_0", "q4_0"].map((t) => <option value={t}>{t || "default"}</option>)}
+            {["", "f16", "bf16", "q8_0", "q5_0", "q4_0"].map((t) => <option value={t}>{t || (s.flash_attn === "off" ? "default (f16, flash attention is off)" : "default (q8_0)")}</option>)}
           </select>
         </label>
       </div>

@@ -1,7 +1,9 @@
 import { effect, signal } from "@preact/signals";
+import { open as pickFolder } from "@tauri-apps/plugin-dialog";
 import { api } from "../api";
-import { chat, checkpointIdsFrom, errText, settings, toast } from "../state";
-import { closeTab, openTab, pinTab, renameTabs } from "./tabs";
+import { busy, chat, checkpointIdsFrom, errText, saveSettings, settings, toast } from "../state";
+import { confirmDialog } from "../ui/Confirm";
+import { baseName, closeTab, openTab, pinTab, renameTabs } from "./tabs";
 import type { Tab } from "./tabs";
 
 /* ---------- layout ---------- */
@@ -175,6 +177,51 @@ export function onRenamed(from: string, to: string) {
   files.value = next;
 }
 
+/* ---------- workspace ---------- */
+
+/** `dir` first, without duplicates (Windows paths compare case-insensitively), at most 8. */
+export function pushRecent(list: string[], dir: string, max = 8): string[] {
+  const norm = (p: string) => k(p.replace(/[\\/]+$/, ""));
+  return [dir, ...list.filter((p) => norm(p) !== norm(dir))].slice(0, max);
+}
+
+/**
+ * Switch the workspace. With no `dir`, asks for a folder. Tabs from the old folder are closed
+ * (asking first when some have unsaved changes). Returns whether the workspace changed.
+ */
+export async function openWorkspace(dir?: string): Promise<boolean> {
+  const s = settings.value;
+  if (busy.value) {
+    toast("Stop the agent before switching folders.", "info");
+    return false;
+  }
+  const cur = (s?.workspace ?? "").replace(/[\\/]+$/, "");
+  if (!dir) {
+    const picked = await pickFolder({ directory: true, multiple: false, defaultPath: cur || undefined });
+    if (typeof picked !== "string") return false;
+    dir = picked;
+  }
+  dir = dir.replace(/[\\/]+$/, "");
+  if (k(dir) === k(cur)) return false;
+  const unsaved = tabs.value.filter((t) => dirty.value.has(t.path));
+  if (unsaved.length) {
+    const yes = await confirmDialog({
+      title: "Unsaved changes",
+      body: `${unsaved.map((t) => baseName(t.path)).join(", ")} ${unsaved.length === 1 ? "has" : "have"} unsaved changes. Open the other folder and discard them?`,
+      confirm: "Discard and switch",
+      danger: true,
+    });
+    if (!yes) return false;
+  }
+  const ok = await saveSettings({ workspace: dir, recent_workspaces: pushRecent(s?.recent_workspaces ?? [], dir) });
+  if (!ok) return false;
+  tabs.value = [];
+  active.value = null;
+  files.value = {};
+  dirty.value = new Set();
+  return true;
+}
+
 /* ---------- agent changes ---------- */
 
 function absPath(rel: string): string {
@@ -223,6 +270,34 @@ export async function revertAgentChange(path: string) {
   } catch (e) {
     toast(`Revert failed: ${errText(e)}`, "error");
   }
+}
+
+/** What you decided per file in the "changes in this run" list, by `${chat}:${request index}:${path}`. */
+export const runDecisions = signal<Record<string, "kept" | "reverted">>({});
+export const decisionKey = (requestIndex: number, rel: string) => `${chat.value.id}:${requestIndex}:${rel.toLowerCase()}`;
+
+export function keepRunFile(requestIndex: number, rel: string) {
+  runDecisions.value = { ...runDecisions.value, [decisionKey(requestIndex, rel)]: "kept" };
+  const p = findOpen(absPath(rel));
+  if (p && files.value[p]?.agent) patchMeta(p, { agent: undefined });
+}
+
+/** Put one file back to how it was before request `requestIndex` (the agent's changes to it in this run). */
+export async function revertRunFile(requestIndex: number, rel: string) {
+  const abs = absPath(rel);
+  try {
+    await api.checkpointRevertFile(chat.value.id, checkpointIdsFrom(requestIndex), abs);
+  } catch (e) {
+    toast(`Revert failed: ${errText(e)}`, "error");
+    return;
+  }
+  runDecisions.value = { ...runDecisions.value, [decisionKey(requestIndex, rel)]: "reverted" };
+  const p = findOpen(abs);
+  if (p) {
+    patchMeta(p, { agent: undefined });
+    await reloadFile(p);
+  }
+  toast(`${rel.split(/[\\/]/).pop()} reverted`, "info");
 }
 
 /** Open agent edits as they happen (only new ones, not when switching chats). */

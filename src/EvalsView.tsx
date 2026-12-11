@@ -8,6 +8,8 @@ import { engine, errText, toast } from "./state";
 /** live state survives switching tabs while an eval runs */
 const running = signal(false);
 const live = signal<Record<string, "running" | EvalResult>>({});
+/** code map for the next batch: follow the setting, or force it on/off to compare */
+const mapMode = signal<"setting" | "on" | "off">("setting");
 let listening = false;
 
 function ensureListener() {
@@ -46,7 +48,7 @@ export function EvalsView() {
     live.value = {};
     setErr("");
     try {
-      const b = await api.evalRun();
+      const b = await api.evalRun(undefined, mapMode.value === "setting" ? undefined : mapMode.value === "on");
       toast(`Evals: ${b.passed}/${b.total} passed on ${b.model}`, b.passed === b.total ? "success" : "info");
     } catch (e) {
       setErr(errText(e));
@@ -59,8 +61,8 @@ export function EvalsView() {
   return (
     <div class="runs evals">
       <div class="hint">
-        Six small agent tasks run on the loaded model in a scratch folder (your workspace is not touched). Use them to compare models,
-        quantizations and settings for editing reliability and speed.
+        Small agent tasks run on the loaded model in a scratch folder (your workspace is not touched). Use them to compare models,
+        quantizations and settings for editing reliability and speed. Run once with the code map on and once off to see what it changes.
       </div>
       <div class="log-toolbar">
         {running.value ? (
@@ -70,6 +72,14 @@ export function EvalsView() {
             <Icon name="play" size={12} /> Run evals
           </button>
         )}
+        <label class="inline" title="Code map for this run">
+          Code map{" "}
+          <select value={mapMode.value} disabled={running.value} onChange={(e) => (mapMode.value = (e.target as HTMLSelectElement).value as "setting" | "on" | "off")}>
+            <option value="setting">as in Settings</option>
+            <option value="on">on</option>
+            <option value="off">off</option>
+          </select>
+        </label>
         <span class="spacer" />
         <button class="icon-btn" title="Refresh" aria-label="Refresh results" onClick={load}><Icon name="refresh" size={14} /></button>
       </div>
@@ -105,14 +115,16 @@ export function EvalsView() {
           <div class="section-title">History</div>
           <table class="eval-table">
             <thead>
-              <tr><th>Model</th><th>Pass</th><th>Avg time</th><th>Edit misses</th><th>Rewrites</th></tr>
+              <tr><th>Model</th><th>Map</th><th>Pass</th><th>Avg time</th><th>Turns</th><th>Edit misses</th><th>Rewrites</th></tr>
             </thead>
             <tbody>
               {history.map((b) => (
                 <tr key={b.id} title={new Date(b.started).toLocaleString()}>
                   <td class="ellipsis" style={{ maxWidth: 120 }}>{b.model}{b.cancelled ? " (stopped)" : ""}</td>
+                  <td>{b.code_map === undefined ? "–" : b.code_map ? "on" : "off"}</td>
                   <td class={b.passed === b.total ? "ok" : ""}>{b.passed}/{b.total}</td>
                   <td>{secs(Math.round(avg(b.results.map((r) => r.ms))))}</td>
+                  <td>{b.results.reduce((a, r) => a + r.turns, 0)}</td>
                   <td>{b.results.reduce((a, r) => a + r.edit_failures, 0)}</td>
                   <td>{b.results.reduce((a, r) => a + r.rewrites, 0)}</td>
                 </tr>

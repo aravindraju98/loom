@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { save } from "@tauri-apps/plugin-dialog";
 import { api } from "../api";
+import type { ChatHit, ChatSummary } from "../api";
 import { ChatView } from "../ChatView";
 import { Icon } from "../icons";
-import { ModelPicker } from "../ModelPicker";
 import { busy, chat, chatFilter, chatMarkdown, chats, errText, openChat, removeChat, renameChat, startNewChat, toast } from "../state";
 import { confirmDialog } from "../ui/Confirm";
 
@@ -39,13 +39,42 @@ async function askDelete(id: string, title: string) {
   if (ok) await removeChat(id);
 }
 
-/** Past chats: search, open, rename, delete. */
+/** `text` with each word of `q` marked. */
+function Highlight({ text, q }: { text: string; q: string }) {
+  const words = q.split(/\s+/).filter(Boolean).map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  if (!words.length) return <>{text}</>;
+  const parts = text.split(new RegExp(`(${words.join("|")})`, "gi"));
+  return <>{parts.map((p, i) => (i % 2 ? <mark key={i}>{p}</mark> : p))}</>;
+}
+
+/** Past chats: search (titles, what was said, files changed), open, rename, delete. */
 function ChatMenu({ onClose }: { onClose: () => void }) {
   const ref = useRef<HTMLDivElement>(null);
   const [renaming, setRenaming] = useState<string | null>(null);
   const [cursor, setCursor] = useState(0);
   const q = chatFilter.value.trim().toLowerCase();
-  const list = q ? chats.value.filter((c) => (c.title ?? "").toLowerCase().includes(q)) : chats.value;
+  // titles match at once; what was said (and the files changed) is searched in the background
+  const [hits, setHits] = useState<ChatHit[]>([]);
+  useEffect(() => {
+    if (q.length < 2) {
+      setHits([]);
+      return;
+    }
+    let alive = true;
+    const t = setTimeout(() => void api.chatSearch(q).then((r) => alive && setHits(r)).catch(() => alive && setHits([])), 150);
+    return () => {
+      alive = false;
+      clearTimeout(t);
+    };
+  }, [q]);
+  const byTitle = q ? chats.value.filter((c) => (c.title ?? "").toLowerCase().includes(q)) : chats.value;
+  const snippets = new Map(hits.map((h) => [h.id, h.snippet]));
+  const list: (ChatSummary & { snippet?: string })[] = q
+    ? [
+      ...byTitle.map((c) => ({ ...c, snippet: snippets.get(c.id) })),
+      ...hits.filter((h) => !byTitle.some((c) => c.id === h.id)).map((h) => ({ id: h.id, title: h.title, updated: h.updated, snippet: h.snippet })),
+    ]
+    : chats.value;
 
   useEffect(() => {
     ref.current?.querySelector<HTMLInputElement>("input")?.focus();
@@ -64,7 +93,7 @@ function ChatMenu({ onClose }: { onClose: () => void }) {
       <div class="searchbar">
         <Icon name="search" size={13} />
         <input
-          placeholder="Search chats"
+          placeholder="Search chats: titles, messages, file names"
           aria-label="Search chats"
           value={chatFilter.value}
           onInput={(e) => { chatFilter.value = (e.target as HTMLInputElement).value; setCursor(0); }}
@@ -97,7 +126,10 @@ function ChatMenu({ onClose }: { onClose: () => void }) {
                 />
               ) : (
                 <button class="chat-row-open" onClick={() => pick(c.id)} onMouseEnter={() => setCursor(i)}>
-                  <span class="ellipsis grow">{c.title || "Untitled"}</span>
+                  <span class="chat-row-main grow">
+                    <span class="ellipsis">{c.title || "Untitled"}</span>
+                    {c.snippet && <span class="chat-row-snippet ellipsis"><Highlight text={c.snippet} q={q} /></span>}
+                  </span>
                   <span class="chat-row-when">{when(c.updated)}</span>
                 </button>
               )}
@@ -136,7 +168,6 @@ export function ChatPanel() {
         </button>
         {menu && <ChatMenu onClose={() => setMenu(false)} />}
       </div>
-      <div class="chat-model"><ModelPicker /></div>
       <ChatView />
     </section>
   );

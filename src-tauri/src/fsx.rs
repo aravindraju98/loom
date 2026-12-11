@@ -188,13 +188,16 @@ pub fn fs_watch(app: AppHandle) -> Result<(), String> {
                     break;
                 }
             }
-            let paths: Vec<String> = batch.into_iter().filter(|p| !ignored_change(p)).map(|p| p.to_string_lossy().into_owned()).collect();
+            let changed: Vec<PathBuf> = batch.into_iter().filter(|p| !ignored_change(p)).collect();
+            crate::codemap::invalidate(&changed);
+            let paths: Vec<String> = changed.iter().map(|p| p.to_string_lossy().into_owned()).collect();
             if !paths.is_empty() {
                 let _ = app.emit("fs-changed", paths);
             }
         }
         // channel closed: the watcher was replaced
     });
+    crate::codemap::set_watched(Some(&ws));
     *g = Some((ws, w));
     Ok(())
 }
@@ -229,6 +232,73 @@ pub fn fs_list(path: String) -> Result<Vec<FsEntry>, String> {
     }
     out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
     Ok(out)
+}
+
+/// How well `query` matches a workspace-relative path (higher is better), or None. Letters must appear in
+/// order; matches in the file name, at word starts and in one run score more.
+pub fn path_score(rel: &str, query: &str) -> Option<i64> {
+    let q: Vec<char> = query.to_lowercase().chars().filter(|c| !c.is_whitespace()).collect();
+    if q.is_empty() {
+        return Some(0);
+    }
+    let p: Vec<char> = rel.to_lowercase().chars().collect();
+    let name_at = rel.rfind(['/', '\\']).map(|i| rel[..=i].chars().count()).unwrap_or(0);
+    let (mut qi, mut score, mut prev) = (0usize, 0i64, usize::MAX);
+    for (i, &c) in p.iter().enumerate() {
+        if qi < q.len() && c == q[qi] {
+            score += 1;
+            if i >= name_at {
+                score += 3;
+            }
+            if i == 0 || matches!(p[i - 1], '/' | '\\' | '_' | '-' | '.' | ' ') {
+                score += 4;
+            }
+            if prev != usize::MAX && i == prev + 1 {
+                score += 5;
+            }
+            prev = i;
+            qi += 1;
+        }
+    }
+    (qi == q.len()).then(|| score * 100 - p.len() as i64)
+}
+
+#[derive(Serialize)]
+pub struct FoundFile {
+    pub path: String,
+    pub rel: String,
+}
+
+/// Files in the workspace matching `query` (letters in order, like "eng" for "app/engine.py"), best first.
+/// Respects .gitignore and skips build and dependency folders.
+#[tauri::command]
+pub async fn fs_find(query: String, limit: Option<usize>) -> Result<Vec<FoundFile>, String> {
+    let ws = workspace()?;
+    tokio::task::spawn_blocking(move || find_in(&ws, &query, limit.unwrap_or(30).min(100))).await.map_err(|e| e.to_string())
+}
+
+pub fn find_in(ws: &Path, query: &str, limit: usize) -> Vec<FoundFile> {
+    const SKIP: &[&str] = &["node_modules", "target", ".git", "__pycache__", ".venv", "venv", "dist", "build", ".next"];
+    let walker = ignore::WalkBuilder::new(ws)
+        .hidden(false)
+        .filter_entry(|e| !(e.file_type().is_some_and(|t| t.is_dir()) && SKIP.contains(&e.file_name().to_string_lossy().as_ref())))
+        .build();
+    let mut hits: Vec<(i64, FoundFile)> = vec![];
+    for (n, e) in walker.flatten().enumerate() {
+        if n > 50_000 {
+            break;
+        }
+        if !e.file_type().is_some_and(|t| t.is_file()) {
+            continue;
+        }
+        let Ok(rel) = e.path().strip_prefix(ws) else { continue };
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        if let Some(s) = path_score(&rel, query) {
+            hits.push((s, FoundFile { path: e.path().to_string_lossy().into_owned(), rel }));
+        }
+    }
+    hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.rel.cmp(&b.1.rel)));
+    hits.into_iter().take(limit).map(|(_, f)| f).collect()
 }
 
 #[derive(Serialize)]
@@ -279,6 +349,24 @@ pub fn fs_reveal(path: String) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_files_by_letters_in_order() {
+        assert!(path_score("app/engine.py", "eng").is_some());
+        assert!(path_score("app/engine.py", "pye").is_none());
+        // the file name beats a folder that happens to match
+        assert!(path_score("src/engine.rs", "engine") > path_score("engine/src/lib.rs", "engine"));
+        let d = std::env::temp_dir().join(format!("harness_find_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("app")).unwrap();
+        std::fs::create_dir_all(d.join("node_modules/x")).unwrap();
+        std::fs::write(d.join("app/engine.py"), "").unwrap();
+        std::fs::write(d.join("README.md"), "").unwrap();
+        std::fs::write(d.join("node_modules/x/engine.js"), "").unwrap();
+        let r: Vec<String> = find_in(&d, "eng", 10).into_iter().map(|f| f.rel).collect();
+        assert_eq!(r, vec!["app/engine.py".to_string()]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("harness_fsx_{name}_{}", std::process::id()));

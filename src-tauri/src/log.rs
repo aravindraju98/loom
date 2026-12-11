@@ -94,7 +94,7 @@ pub fn set_secrets(list: Vec<String>) {
 pub fn init(app: AppHandle) {
     let _ = APP.set(app.clone());
     let s = crate::store::load_settings();
-    let mut secrets = vec![s.api_key.clone(), s.hf_token.clone()];
+    let mut secrets = vec![s.api_key.clone(), s.hf_token.clone(), s.brave_key.clone()];
     secrets.extend(s.providers.iter().map(|p| p.api_key.clone()));
     set_secrets(secrets);
     // drop old files

@@ -1,6 +1,6 @@
 //! The chat/agent loop: stream a completion, run requested tools (with approval), repeat.
 use crate::util::LockExt;
-use crate::{checkpoint, context, engine::Engine, mcp::Mcp, policy, toolparse, tools, trace};
+use crate::{batch, checkpoint, context, engine::Engine, mcp::Mcp, playwright, policy, shellview, shots, toolparse, tools, trace};
 use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -18,6 +18,8 @@ use tokio::sync::{oneshot, Notify};
 pub struct Agent {
     runs: Mutex<HashMap<String, Arc<RunCtl>>>,
     perms: Mutex<HashMap<String, oneshot::Sender<bool>>>,
+    /// questions the model asked the user (ask_user), waiting for an answer
+    asks: Mutex<HashMap<String, oneshot::Sender<String>>>,
     always: Mutex<HashSet<(String, String)>>,
 }
 
@@ -29,6 +31,22 @@ pub(crate) struct RunCtl {
     headless: bool,
     /// every message the run produced, for headless callers
     transcript: Mutex<Vec<Value>>,
+    /// notes the user sent while the run was working, read before the next model turn
+    nudges: Mutex<Vec<String>>,
+    /// the chat the run answers in (background tasks report to it)
+    chat_id: String,
+    /// results of background tasks that ended during the run: (task id, message), read before the next model turn
+    notes: Mutex<Vec<(String, Value)>>,
+}
+
+/// A background task ended: give its result to the run going on in its chat, if there is one. The task counts as
+/// delivered only when that run has read it; if the run ends first, the app picks it up with `bg_take`.
+pub fn offer_note(app: &AppHandle, chat_id: &str, task_id: &str, note: Value) {
+    let agent = app.state::<Agent>();
+    let runs = agent.runs.lk();
+    if let Some(ctl) = runs.values().find(|c| !c.headless && c.chat_id == chat_id && !c.is_cancelled()) {
+        ctl.notes.lk().push((task_id.to_string(), note));
+    }
 }
 
 fn emit_msg(app: &AppHandle, ctl: &RunCtl, run_id: &str, m: &Value) {
@@ -59,6 +77,147 @@ pub struct RunArgs {
     /// restore point for file changes made while answering this message
     #[serde(default)]
     pub checkpoint_id: Option<String>,
+    /// force the code map on or off (evals); None follows the setting
+    #[serde(default)]
+    pub code_map: Option<bool>,
+    /// "plan": read-only tools, and the plan is saved for the user to approve
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// commands: "ask", "allowlist" or "auto" (the switch under the message box); None follows the settings
+    #[serde(default)]
+    pub run_mode: Option<String>,
+}
+
+/// What may run without asking (Cursor's auto-run mode and protections).
+pub struct Gate<'a> {
+    pub run_mode: &'a str,
+    pub protect_external: bool,
+    pub protect_delete: bool,
+    pub protect_dotfiles: bool,
+    pub protect_mcp: bool,
+    pub ask_file_edits: bool,
+}
+
+/// One tool call, as the gate sees it.
+#[derive(Default)]
+pub struct CallFacts<'a> {
+    pub name: &'a str,
+    pub builtin: bool,
+    /// may change something (file tools, commands, MCP tools not marked read-only)
+    pub risky: bool,
+    /// why it reaches outside the workspace
+    pub outside: Option<&'a str>,
+    pub dangerous: bool,
+    pub dotfile: bool,
+    /// the user allowed this tool for the chat or workspace
+    pub allowed: bool,
+    /// the command is on the allow list
+    pub listed: bool,
+    /// runs code the model wrote inside a browser: asks every time, whatever the mode or earlier answers
+    pub always_ask: bool,
+}
+
+impl Gate<'_> {
+    /// None: run without asking. Some(warning): ask the user first ("" when there is nothing special to say).
+    pub fn check(&self, c: &CallFacts) -> Option<String> {
+        if c.always_ask {
+            return Some("This runs code the model wrote inside the browser page. It asks every time, even when everything else runs without asking.".into());
+        }
+        if let Some(why) = c.outside.filter(|_| self.protect_external) {
+            return Some(format!("This reaches outside the workspace: {why}."));
+        }
+        if c.dangerous {
+            return Some("This command can change things outside the workspace or can't be undone. Read it carefully.".into());
+        }
+        if !c.risky {
+            return None;
+        }
+        if c.dotfile && self.protect_dotfiles && c.name != "delete_file" {
+            return Some("This changes a dotfile (settings or secrets such as .env or .git).".into());
+        }
+        if c.allowed {
+            return None;
+        }
+        if c.builtin && tools::is_file_edit(c.name) {
+            return self.ask_file_edits.then(String::new);
+        }
+        if c.name == "delete_file" {
+            return self.protect_delete.then(String::new);
+        }
+        if c.name == "run_shell" {
+            return match self.run_mode {
+                "auto" => None,
+                "allowlist" if c.listed => None,
+                _ => Some(String::new()),
+            };
+        }
+        if !c.builtin {
+            return (self.protect_mcp || self.run_mode != "auto").then(String::new);
+        }
+        Some(String::new())
+    }
+}
+
+/// A path with a part that starts with a dot (.env, .git/config, .vscode/settings.json).
+fn is_dotfile(path: &str) -> bool {
+    path.split(['/', '\\']).any(|p| p.len() > 1 && p.starts_with('.') && p != "..")
+}
+
+/// Told to the model in plan mode (part of the system prompt, so it stays the same on every turn).
+pub const PLAN_PROMPT: &str = "PLAN MODE: you cannot change files or run commands in this mode. Use the read-only tools to look at the code, then call submit_plan with the plan: it is saved as a document the user reads, edits and approves. Do not write the plan as chat text and do not start the work. If the request is too vague to plan, ask your questions first. Write the plan in Markdown with these sections, short and specific:\n## Goal\none or two sentences.\n## Changes\neach file by path, and what changes in it.\n## Steps\nnumbered, in the order you would do them, each with how to check it works.\n## Risks and questions\nanything the user should decide.";
+
+/// Told to the model in every mode that has tools: asking for a plan must not start the work.
+pub const PLAN_REQUEST_HINT: &str = "When the user asks you to plan something, or before a large or risky change, look at the code with the read-only tools, then call submit_plan and stop. Start the work only after the user approves the plan; the approval message names the plan file, which you read first because the user may have edited it. After approval, track progress with update_plan.";
+
+/// Ask mode: questions and explanations, nothing changes.
+pub const ASK_PROMPT: &str = "Ask mode: answer the user's questions and explain the code. You can only look: read files, search, list folders, use the code map. You cannot change files or run commands. When the user wants a change, explain it and show the code in your answer, and tell them to switch to Agent mode (or press Build after a plan) to have it made.";
+
+/// In plan and ask mode: tools that only read. Everything that changes files, runs commands or may have side effects is hidden.
+pub fn plan_mode_allows(name: &str, mcp_read_only: &HashSet<String>) -> bool {
+    if tools::is_builtin(name) {
+        !tools::needs_approval(name) && name != "update_plan" && name != "task_stop"
+    } else {
+        mcp_read_only.contains(name)
+    }
+}
+
+/// The server and tool an `mcp_call` names.
+fn target(args: &Value) -> (&str, &str) {
+    (args["server"].as_str().unwrap_or(""), args["tool"].as_str().unwrap_or(""))
+}
+
+/// A tool of an optional server that only looks: its own read-only hint, or the browser tools that only look.
+fn lazy_read_only(mcp: &Mcp, server: &str, tool: &str) -> bool {
+    mcp.tool(server, tool).is_some_and(|t| t.read_only) || playwright::is_read_only(tool)
+}
+
+/// What an MCP tool returned, as a tool message: its text, and its pictures kept as files for the next request
+/// (see shots.rs). The picture itself is not put in the tool message.
+fn mcp_result(o: crate::mcp::CallOut, chat: &str, vision: bool, max_out: usize) -> (bool, String, Option<Value>) {
+    let mut text = trunc_out(o.text, max_out);
+    let mut names: Vec<String> = vec![];
+    if !o.images.is_empty() {
+        if !vision {
+            text.push_str(&format!(
+                "\n[{} picture(s) not shown: the loaded model cannot read images. Use a tool that returns text instead, such as a page snapshot.]",
+                o.images.len()
+            ));
+        }
+        for im in o.images.iter().filter(|_| vision) {
+            match shots::save(chat, &im.mime, &im.data) {
+                Ok(n) => names.push(n),
+                Err(e) => text.push_str(&format!("\n[a picture was not kept: {e}]")),
+            }
+        }
+        if !names.is_empty() {
+            text.push_str(&format!(
+                "\n[{} picture(s) returned: they follow in the next message while they are among the latest {}.]",
+                names.len(),
+                shots::KEEP
+            ));
+        }
+    }
+    (true, text, (!names.is_empty()).then(|| json!({"shots": names})))
 }
 
 #[derive(Default, Debug)]
@@ -161,11 +320,29 @@ fn ev(app: &AppHandle, run_id: &str, ty: &str, mut payload: Value) {
     let _ = app.emit("agent-event", payload);
 }
 
+/// The user's attached images (data URLs kept in `ui.images`), as OpenAI `image_url` parts.
+fn image_parts(m: &Value) -> Vec<Value> {
+    m["ui"]["images"]
+        .as_array()
+        .map(|a| {
+            a.iter().filter_map(|u| u.as_str()).filter(|u| u.starts_with("data:image/")).map(|u| json!({"type":"image_url","image_url":{"url":u}})).collect()
+        })
+        .unwrap_or_default()
+}
+
 fn strip_for_send(m: &Value) -> Value {
     let elided = context::is_elided(m).then(|| context::stub(m));
+    let images = if m["role"] == "user" { image_parts(m) } else { vec![] };
     let mut m = m.clone();
     if let Some(s) = elided {
         m["content"] = json!(s);
+    }
+    if !images.is_empty() {
+        // text first, then the pictures: the form every vision server accepts
+        let text = m["content"].as_str().unwrap_or("").to_string();
+        let mut parts: Vec<Value> = if text.trim().is_empty() { vec![] } else { vec![json!({"type":"text","text":text})] };
+        parts.extend(images);
+        m["content"] = json!(parts);
     }
     if let Some(o) = m.as_object_mut() {
         o.remove("reasoning_content");
@@ -357,6 +534,81 @@ async fn await_permission(app: &AppHandle, agent: &Agent, ctl: &RunCtl, run_id: 
     allowed && !ctl.is_cancelled()
 }
 
+/// Put the model's question to the user and wait. None: nobody to ask (an eval), or the run was stopped first.
+async fn await_answer(app: &AppHandle, agent: &Agent, ctl: &RunCtl, run_id: &str, call_id: &str, question: &str, options: &[String]) -> Option<String> {
+    if ctl.headless {
+        return None;
+    }
+    let (tx, rx) = oneshot::channel();
+    agent.asks.lk().insert(call_id.to_string(), tx);
+    ev(app, run_id, "ask", json!({"call_id":call_id,"question":question,"options":options}));
+    let answer = tokio::select! {
+        r = rx => r.ok(),
+        _ = ctl.notify.notified() => None,
+    };
+    agent.asks.lk().remove(call_id);
+    answer.filter(|_| !ctl.is_cancelled())
+}
+
+/// The user's answer to `ask_user`.
+#[tauri::command]
+pub fn ask_reply(agent: State<'_, Agent>, call_id: String, answer: String) {
+    if let Some(tx) = agent.asks.lk().remove(&call_id) {
+        let _ = tx.send(answer);
+    }
+}
+
+/// The options of an ask_user call: strings only, short, at most four.
+fn ask_options(args: &Value) -> Vec<String> {
+    args["options"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|s| s.trim().chars().take(120).collect::<String>())
+        .filter(|s| !s.is_empty())
+        .take(4)
+        .collect()
+}
+
+/// Every this many steps of one run the model is asked to say where it stands.
+const PROGRESS_EVERY: u32 = 20;
+
+/// A note added to the last tool result of step `turn` (0-based): a check on progress every PROGRESS_EVERY steps, and a
+/// warning two steps before the step limit. It rides on a tool result, so the run goes on instead of ending on a
+/// message that has no tool call. None on the steps in between.
+pub fn progress_note(turn: u32, max_turns: u32) -> Option<String> {
+    let n = turn + 1;
+    if max_turns >= 10 && n + 2 == max_turns {
+        return Some(format!(
+            "[Harness: step {n} of at most {max_turns}; the run stops soon. Finish the step you are on, then say what is done, what is not, and how to run it.]"
+        ));
+    }
+    n.is_multiple_of(PROGRESS_EVERY).then(|| {
+        format!(
+            "[Harness progress check, step {n} of at most {max_turns}: before your next call, say in one or two sentences where you are against the plan and what is left. If the approach you are on has failed twice, stop and tell the user why, or use ask_user. Otherwise carry on.]"
+        )
+    })
+}
+
+/// The workspace part of the system prompt: where the model is, and how to look, change, run and work.
+pub fn workspace_prompt(ws: &str, shell: &str) -> String {
+    format!(
+        "Workspace folder: {ws}\nShell: {shell}.\n\n\
+Looking: use list_dir, glob, grep and read_file: they are instant and need no approval. Use run_shell only for what they cannot do (build, test, git, run a program). Do not look at the same folder again when nothing has changed.\n\n\
+Changing: use edit_file (or edit_lines with line numbers from read_file) on existing files; never rewrite a whole file to change a few lines, and keep old_string short. For a big file, read_file with outline=true first, then read only the part you need. Large new files: write the first part, then write_file with append=true for each next part (about 150 lines per call).\n\n\
+Running: for a long command (a build, a test suite, a server, a big download) use run_shell with background=true: it returns at once and you are given the result when it ends. When a website or API refuses requests (HTTP 429 or 503), wait once before retrying, or run the work in the background; do not poll it step after step.\n\n\
+Working:\n\
+- Get a thin version working end to end first and run it once; then improve it. Check a change on one example, not by tuning against several.\n\
+- Put calls that do not depend on each other in the same turn.\n\
+- Keep scratch scripts in one file and edit it; do not create a new one for every try.\n\
+- After you change a web page or UI, look at it: start its dev server with run_shell background=true, call screenshot with its address, fix what is wrong, and look again (at most three rounds).\n\
+- If an approach has failed twice, stop and say so, or try a different one. If you are blocked on a decision only the user can make, use ask_user; otherwise keep going without asking.\n\
+- Say in a sentence what you are about to do and why. Report only what the tool output showed, and say what failed or was skipped.\n\
+- When you finish, say what is done, what is not, and how to run it."
+    )
+}
+
 /// Instructions a project keeps for coding agents, if the workspace has them.
 pub fn project_instructions(ws: &std::path::Path) -> Option<(String, String)> {
     const NAMES: &[&str] = &["AGENTS.md", "CLAUDE.md", ".harness/instructions.md", ".github/copilot-instructions.md", ".cursorrules"];
@@ -384,8 +636,160 @@ fn trunc_out(s: String, max: usize) -> String {
     format!("{}\n...[output truncated: {} more characters]", &s[..cut], s.len() - cut)
 }
 
+/// What the loop needs to record a tool call once it has finished (see `batch`).
+struct Pending {
+    id: String,
+    name: String,
+    args: Value,
+    key: String,
+    builtin: bool,
+}
+
 /// Same tool + same arguments this many times in one run means the model is stuck.
 const REPEAT_LIMIT: usize = 2;
+
+/// Counts identical calls. A count only holds while nothing changed in between: after a successful edit (or any
+/// other call that changes things), running the same test again is the point, not a loop.
+#[derive(Default)]
+pub struct RepeatGuard {
+    /// bumped by every successful call that changes state
+    epoch: usize,
+    /// call key -> (times called, epoch after its last call)
+    seen: HashMap<String, (usize, usize)>,
+}
+
+impl RepeatGuard {
+    /// Count a call before it runs; returns how many times it has now been made since the last change.
+    pub fn count(&mut self, key: &str) -> usize {
+        let e = self.seen.entry(key.to_string()).or_insert((0, self.epoch));
+        if e.1 != self.epoch {
+            *e = (0, self.epoch);
+        }
+        e.0 += 1;
+        e.0
+    }
+    /// Record a finished call; `changed` when it succeeded and may have changed files or other state.
+    pub fn done(&mut self, key: &str, changed: bool) {
+        if changed {
+            self.epoch += 1;
+        }
+        if let Some(e) = self.seen.get_mut(key) {
+            e.1 = self.epoch;
+        }
+    }
+}
+
+/// Can a successful call have changed files or other state? Then what the repeat guard has counted starts again. A
+/// shell command that only looks at files changes nothing, so it must not reset the counts (it used to: every shell
+/// command did, and that is why the same folders could be listed over and over).
+fn makes_changes(name: &str, args: &Value, builtin: bool, mcp_read_only: &HashSet<String>) -> bool {
+    if name == "mcp_call" {
+        let (_, tool) = target(args);
+        return !(mcp_read_only.contains(&tools::effective_name(name, args)) || playwright::is_read_only(tool));
+    }
+    if builtin {
+        tools::needs_approval(name) && !(name == "run_shell" && shellview::parse(args["command"].as_str().unwrap_or("")).is_some())
+    } else {
+        !mcp_read_only.contains(name)
+    }
+}
+
+/// How many times the same folder or file may be looked at, since something last changed, before another look at only
+/// places already seen is refused.
+const LOOK_LIMIT: usize = 2;
+
+/// What the guard has to say about a call that looks at folders or files (`list_dir`, `read_file`, or a shell command
+/// that only looks: see shellview.rs).
+#[derive(Default, Debug, PartialEq, Eq)]
+pub struct LookCheck {
+    /// every place it looks at was already seen more than LOOK_LIMIT times and nothing changed: it is not run
+    pub refuse: Option<String>,
+    /// some places were seen many times already: added to the result
+    pub note: Option<String>,
+    /// a shell command that only looked: use the dedicated tools instead (added to the result)
+    pub hint: Option<String>,
+}
+
+/// Count what a call looks at, and judge it. Places are counted across `list_dir`, `read_file` and shell commands alike
+/// (`src`, `./src/` and `Get-ChildItem src` are one place), and the counts start again whenever a call that
+/// changes something succeeds, as for identical calls.
+pub fn look_check(name: &str, args: &Value, seen: &mut RepeatGuard) -> LookCheck {
+    let mut c = LookCheck::default();
+    let key = |kind: &str, p: &str| format!("look\u{1}{kind}\u{1}{p}");
+    let (lists, reads, looking) = match name {
+        "list_dir" => (vec![shellview::norm_path(args["path"].as_str().unwrap_or("."))], vec![], None),
+        "read_file" => {
+            // only counted, so that a shell command reading the same file is recognised; read_file has its own handling
+            if let Some(p) = args["path"].as_str() {
+                seen.count(&key("read", &shellview::norm_path(p)));
+            }
+            return c;
+        }
+        "run_shell" if !args["background"].as_bool().unwrap_or(false) => match shellview::parse(args["command"].as_str().unwrap_or("")) {
+            Some(l) => (l.lists.clone(), l.reads.clone(), Some(l)),
+            None => return c,
+        },
+        _ => return c,
+    };
+    let mut places: Vec<(&str, usize)> = vec![];
+    for p in &lists {
+        places.push((p, seen.count(&key("list", p))));
+    }
+    for p in &reads {
+        places.push((p, seen.count(&key("read", p))));
+    }
+    let again: Vec<&str> = places.iter().filter(|(_, n)| *n > LOOK_LIMIT).map(|(p, _)| *p).collect();
+    let names = |v: &[&str]| v.iter().map(|p| if *p == "." { "the workspace folder" } else { *p }).collect::<Vec<_>>().join(", ");
+    if !places.is_empty() && again.len() == places.len() {
+        c.refuse = Some(format!(
+            "You already looked at {} more than {LOOK_LIMIT} times and nothing has changed since, so this would show the same thing. Use what you already have, or look somewhere new.",
+            names(&again)
+        ));
+    } else if !again.is_empty() {
+        c.note = Some(format!(
+            "[Harness: {} {} already looked at more than {LOOK_LIMIT} times and nothing has changed since.]",
+            names(&again),
+            if again.len() == 1 { "was" } else { "were" }
+        ));
+    }
+    if let Some(l) = &looking {
+        c.hint = Some(shellview::hint(l));
+    }
+    c
+}
+
+/// This many failed tool calls in a row (denials not counted) pause the run: the model is going in circles.
+pub const STUCK_AFTER: usize = 4;
+
+/// Counts failed tool calls in a row; a success resets it. A call the user denied says nothing about the model.
+#[derive(Default)]
+pub struct FailStreak(usize);
+
+impl FailStreak {
+    pub fn record(&mut self, ok: bool, output: &str) {
+        if ok {
+            self.0 = 0;
+        } else if output != DENIED && output != CANCELLED_TOOL {
+            self.0 += 1;
+        }
+    }
+    pub fn stuck(&self) -> bool {
+        self.0 >= STUCK_AFTER
+    }
+}
+
+const DENIED: &str = "The user denied this tool call.";
+
+/// A call whose arguments are another tool's call, e.g. edit_file with {"run_shell": "..."}: the model mixed up its tools.
+/// Returns that other tool's name. Never rerouted: running it that way would skip its approval.
+pub fn mixed_up_call<'a>(name: &str, args: &Value, known: &'a HashSet<String>) -> Option<&'a str> {
+    let o = args.as_object()?;
+    if o.len() != 1 {
+        return None;
+    }
+    let k = o.keys().next()?;
+    known.iter().find(|t| t.as_str() == k && t.as_str() != name).map(String::as_str)
+}
 
 fn tool_props(defs: &[Value], name: &str) -> Option<Map<String, Value>> {
     defs.iter().find(|d| d["function"]["name"].as_str() == Some(name)).and_then(|d| d["function"]["parameters"]["properties"].as_object().cloned())
@@ -398,6 +802,40 @@ fn backoff(n: u32) -> Duration {
 
 const MAX_RETRIES: u32 = 3;
 
+/// Ask the loaded model to write the briefing that replaces old messages. One plain
+/// (non-streaming, no tools) completion; the caller keeps going without a summary if it fails.
+async fn summarize(client: &reqwest::Client, ep: &crate::engine::Endpoint, log: &str, cancel: &RunCtl) -> Result<String, String> {
+    let mut body = json!({
+        "model": ep.model, "stream": false, "temperature": 0.2, "max_tokens": 900,
+        "messages": [
+            {"role": "system", "content": context::SUMMARY_SYSTEM},
+            {"role": "user", "content": format!("Work log to compress:\n\n{log}")},
+        ],
+    });
+    if ep.local {
+        // a briefing needs no chain of thought, and local reasoning models would spend the budget on it
+        body["chat_template_kwargs"] = json!({"enable_thinking": false});
+    }
+    let mut rq = client.post(format!("{}/v1/chat/completions", ep.base)).timeout(Duration::from_secs(300)).json(&body);
+    if !ep.key.is_empty() {
+        rq = rq.bearer_auth(&ep.key);
+    }
+    let resp = tokio::select! {
+        r = rq.send() => r.map_err(|e| format!("summary request failed: {e}"))?,
+        _ = cancel.notify.notified() => return Err("cancelled".into()),
+    };
+    if !resp.status().is_success() {
+        let st = resp.status().as_u16();
+        return Err(format!("summary request returned {st}: {}", resp.text().await.unwrap_or_default().chars().take(200).collect::<String>()));
+    }
+    let v: Value = resp.json().await.map_err(|e| format!("bad summary response: {e}"))?;
+    let text = v["choices"][0]["message"]["content"].as_str().unwrap_or("").trim().to_string();
+    if text.len() < 40 {
+        return Err("the model returned an empty summary".into());
+    }
+    Ok(text.chars().take(4000).collect())
+}
+
 async fn run_loop(app: AppHandle, a: RunArgs, ctl: Arc<RunCtl>, run: &trace::Run) -> Result<&'static str, String> {
     let eng = app.state::<Engine>();
     let mcp = app.state::<Arc<Mcp>>();
@@ -405,16 +843,68 @@ async fn run_loop(app: AppHandle, a: RunArgs, ctl: Arc<RunCtl>, run: &trace::Run
     let ep = eng.endpoint().await.ok_or("no model loaded: load one from the Models tab")?;
     run.set(json!({"model": ep.model, "engine": ep.engine, "ctx": ep.ctx, "local": ep.local}));
     let client = reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).build().map_err(|e| e.to_string())?;
+    // pictures a tool returns go back to the model only when it can read them
+    let vision = eng.status().await.vision;
 
     let ws = if a.workspace.is_empty() { None } else { Some(PathBuf::from(&a.workspace)) };
     let tier = tools::Tier::from_ctx(ep.ctx, ep.local);
     let recorder = a.checkpoint_id.as_ref().map(|id| checkpoint::Recorder { chat: a.chat_id.clone(), id: id.clone() });
-    let tctx = ws.as_ref().map(|w| tools::ToolCtx::new(w.clone(), tier, recorder));
+    let perms = crate::store::load_settings();
+    // shared, so a read-only tool can keep running in the background while the loop goes on (see batch.rs)
+    let tctx = ws.as_ref().map(|w| {
+        Arc::new(
+            tools::ToolCtx::new(w.clone(), tier, recorder)
+                .with_chat(&a.chat_id)
+                .with_vision(vision)
+                .with_sandbox(crate::sandbox::Policy::from_settings(&perms)),
+        )
+    });
+    let run_mode = match (a.run_mode.as_deref(), perms.run_mode.as_str()) {
+        (Some(m), _) if !m.is_empty() => m.to_string(),
+        (_, m) if !m.is_empty() => m.to_string(),
+        _ if a.auto_approve || perms.auto_approve => "auto".to_string(),
+        _ => "allowlist".to_string(),
+    };
+    // evals run in a scratch folder with nobody to ask: only dangerous commands are held back there
+    let guard = !ctl.headless;
+    let gate = Gate {
+        run_mode: &run_mode,
+        protect_external: perms.protect_external && guard,
+        protect_delete: perms.protect_delete && guard,
+        protect_dotfiles: perms.protect_dotfiles && guard,
+        protect_mcp: perms.protect_mcp && guard,
+        ask_file_edits: perms.ask_file_edits && guard,
+    };
+    let code_map = a.use_tools && ws.is_some() && a.code_map.unwrap_or(perms.code_map);
+    // optional (lazy) MCP servers: only their names are known until the model asks for one
+    let lazy = if a.use_tools { mcp.lazy_servers() } else { vec![] };
     let mut tool_defs: Vec<Value> = vec![];
     let mut mcp_ro: HashSet<String> = HashSet::new();
+    // agent skills: one line each in the prompt, loaded with use_skill when a task calls for one
+    let skills_prompt = match (&ws, a.use_tools) {
+        (Some(w), true) => {
+            let w = w.clone();
+            let list = tokio::task::spawn_blocking(move || crate::skills::list(Some(&w))).await.unwrap_or_default();
+            crate::skills::prompt(&list, tier)
+        }
+        _ => None,
+    };
     if a.use_tools {
         if ws.is_some() {
             tool_defs.extend(tools::schemas(tier));
+        }
+        // asking the user does not need a workspace
+        tool_defs.push(tools::ask_schema());
+        if skills_prompt.is_some() {
+            tool_defs.push(tools::skill_schema());
+        }
+        if code_map {
+            tool_defs.push(crate::codemap::schema());
+        }
+        // web_search / web_fetch only read: no approval, and allowed in plan mode
+        if perms.web_tools {
+            tool_defs.extend(crate::web::schemas());
+            mcp_ro.extend(crate::web::NAMES.iter().map(|n| n.to_string()));
         }
         for (d, ro) in mcp.tool_defs() {
             if ro {
@@ -424,31 +914,137 @@ async fn run_loop(app: AppHandle, a: RunArgs, ctl: Arc<RunCtl>, run: &trace::Run
             }
             tool_defs.push(d);
         }
+        if !lazy.is_empty() {
+            tool_defs.extend(tools::lazy_schemas());
+            // both only look at the tool list; what mcp_call may do is judged per call
+            mcp_ro.insert("discover_tools".into());
+            mcp_ro.insert("mcp_call".into());
+        }
     }
-    let known: HashSet<String> = tool_defs.iter().filter_map(|d| d["function"]["name"].as_str().map(String::from)).collect();
-    run.set(json!({"tier": format!("{tier:?}").to_lowercase(), "tools": known.len()}));
+    let plan_mode = a.mode.as_deref() == Some("plan");
+    let ask_mode = a.mode.as_deref() == Some("ask");
+    if ctl.headless || ask_mode {
+        // evals run with nobody to approve a plan
+        tool_defs.retain(|d| d["function"]["name"] != "submit_plan");
+    }
+    if plan_mode || ask_mode {
+        tool_defs.retain(|d| d["function"]["name"].as_str().is_some_and(|n| plan_mode_allows(n, &mcp_ro)));
+    }
+    let mode_name = if plan_mode {
+        "plan"
+    } else if ask_mode {
+        "ask"
+    } else {
+        "normal"
+    };
+    let mut known: HashSet<String> = tool_defs.iter().filter_map(|d| d["function"]["name"].as_str().map(String::from)).collect();
+    run.set(json!({"tier": format!("{tier:?}").to_lowercase(), "tools": known.len(), "mode": mode_name}));
 
     // Built once: the system prompt and tool list must stay byte-identical across turns so a
     // local server can reuse its KV cache for the whole prefix instead of re-reading it.
     let mut sys = a.system_prompt.clone();
+    let (mut instr, mut instr_block): (Option<(String, String)>, String) = (None, String::new());
+    if plan_mode {
+        sys.push_str(&format!("\n\n{PLAN_PROMPT}"));
+    }
+    if ask_mode {
+        sys.push_str(&format!("\n\n{ASK_PROMPT}"));
+    }
     if let Some(w) = &ws {
-        sys.push_str(&format!(
-            "\n\nWorkspace folder: {}\nShell: PowerShell on Windows.\nTo change an existing file use edit_file (or edit_lines with line numbers from read_file); never rewrite a whole file to change a few lines. For a big file, read_file with outline=true first, then read only the part you need. Large new files: write the first part, then write_file with append=true for each next part (about 150 lines per call).",
-            w.display()
-        ));
+        sys.push_str(&format!("\n\n{}", workspace_prompt(&w.display().to_string(), crate::platform::SHELL_LABEL)));
         if let Some((file, text)) = project_instructions(w) {
             run.set(json!({"instructions": file}));
-            sys.push_str(&format!("\n\nProject instructions from {file} (follow them):\n{text}"));
+            instr_block = format!("\n\nProject instructions from {file} (follow them):\n{text}");
+            sys.push_str(&instr_block);
+            instr = Some((file, text));
+        }
+        if let Some(sp) = &skills_prompt {
+            sys.push_str(&format!("\n\n{sp}"));
+        }
+        if known.contains("submit_plan") && !plan_mode {
+            sys.push_str(&format!("\n\n{PLAN_REQUEST_HINT}"));
+        }
+        if code_map {
+            sys.push_str(
+                "\n\nTo find where a function, class or type is defined or used, call code_map (action=find or refs) instead of reading files to search.",
+            );
+            // Built on the chat's first run and reused unchanged afterwards (see codemap::prompt_map).
+            let focus = a.messages.iter().rev().find(|m| m["role"] == "user").and_then(|m| m["content"].as_str()).unwrap_or("").to_string();
+            let (w, chat, budget) = (w.clone(), a.chat_id.clone(), crate::codemap::prompt_budget(tier, ep.ctx));
+            let t0 = Instant::now();
+            let pm = tokio::task::spawn_blocking(move || crate::codemap::prompt_map(&w, &chat, budget, &focus)).await.ok().flatten();
+            if let Some(pm) = pm {
+                run.set(json!({"code_map": {"files": pm.files, "symbols": pm.symbols, "chars": pm.text.len(), "ms": t0.elapsed().as_millis() as u64}}));
+                sys.push_str(&format!(
+                    "\n\nCode map (taken when this chat started: the most-used files and their definitions, `:N` = line; use code_map for current details):\n{}",
+                    pm.text
+                ));
+            }
         }
     }
 
-    let perms = crate::store::load_settings();
+    if !lazy.is_empty() {
+        sys.push_str("\n\nOptional tool servers (nothing is loaded until you use one: call discover_tools with the server's name and what you need, then mcp_call with a tool and its arguments):");
+        for (n, s) in &lazy {
+            sys.push_str(&format!("\n- {n}: {}", if s.is_empty() { "no description" } else { s }));
+        }
+        sys.push_str("\nUse one when the work needs it, for example to look at a web page you made and fix what is wrong before you say it is done.");
+    }
+
     let mut msgs: Vec<Value> = repair_history(&a.messages);
-    let mut seen: HashMap<String, usize> = HashMap::new();
-    let mut budget = (ep.ctx > 0).then(|| context::Budget::new(ep.ctx as usize, sys.len() + Value::from(tool_defs.clone()).to_string().len()));
-    for _turn in 0..a.max_turns.max(1) {
+    // the chat keeps the system prompt and tools it started with once re-reading it would cost real time (frames.rs)
+    if !ctl.headless {
+        let frame_mode = format!("{}{}", mode_name, if a.use_tools { "" } else { "-notools" });
+        let fresh = crate::frames::build(&a.workspace, sys.clone(), instr.take(), &instr_block, tool_defs.clone());
+        let history_tokens = msgs.iter().map(context::sent_chars).sum::<usize>() / 3;
+        let old = crate::frames::load(&a.chat_id, &frame_mode);
+        let d = crate::frames::decide(old.as_ref(), &fresh, history_tokens);
+        let keep = crate::frames::after(old, fresh, &d);
+        crate::frames::save(&a.chat_id, &frame_mode, &keep);
+        if let crate::frames::Decision::Kept { instructions, announce } = &d {
+            run.set(json!({"frame": "kept"}));
+            sys = keep.sys.clone();
+            tool_defs = keep.tools.clone();
+            known = tool_defs.iter().filter_map(|d| d["function"]["name"].as_str().map(String::from)).collect();
+            if let Some((file, text)) = instructions {
+                let um = json!({"role":"user","content":crate::frames::instructions_note(file, text),"ui":{"nudge":true,"notice":"instructions","file":file}});
+                msgs.push(um.clone());
+                emit_msg(&app, &ctl, &a.run_id, &um);
+            }
+            if *announce {
+                ev(
+                    &app,
+                    &a.run_id,
+                    "notice",
+                    json!({"text":"This chat keeps the tools and settings it started with, so the model can reuse what it has already read. Changes to tools, skills or settings apply to new chats."}),
+                );
+            }
+        }
+    }
+    let mut seen = RepeatGuard::default();
+    let pictures = if vision && !lazy.is_empty() { shots::KEEP * context::IMAGE_CHARS } else { 0 };
+    let mut budget = (ep.ctx > 0).then(|| context::Budget::new(ep.ctx as usize, sys.len() + Value::from(tool_defs.clone()).to_string().len() + pictures));
+    // after a failed summary, wait until the history has grown before trying again
+    let mut summary_retry_at = 0usize;
+    let mut fails = FailStreak::default();
+    for turn in 0..a.max_turns.max(1) {
+        // the user steered while the model worked: their note goes in before the next turn
+        for text in std::mem::take(&mut *ctl.nudges.lk()) {
+            let um = json!({"role":"user","content":text,"ui":{"nudge":true}});
+            run.event("nudge", json!({"chars": text.len()}));
+            msgs.push(um.clone());
+            emit_msg(&app, &ctl, &a.run_id, &um);
+        }
+        // background tasks that ended while the model worked
+        for (task, note) in std::mem::take(&mut *ctl.notes.lk()) {
+            crate::bgtasks::mark_delivered(&task);
+            run.event("bg_note", json!({"task": task}));
+            msgs.push(note.clone());
+            emit_msg(&app, &ctl, &a.run_id, &note);
+        }
         if let Some(b) = &budget {
-            let idx = context::plan_prune(&msgs, b, 2);
+            let start = context::live_start(&msgs);
+            let idx: Vec<usize> = context::plan_prune(&msgs[start..], b, 2).into_iter().map(|i| i + start).collect();
             if !idx.is_empty() {
                 context::apply(&mut msgs, &idx);
                 let ids: Vec<&str> = idx.iter().filter_map(|&i| msgs[i]["tool_call_id"].as_str()).collect();
@@ -459,9 +1055,57 @@ async fn run_loop(app: AppHandle, a: RunArgs, ctl: Arc<RunCtl>, run: &trace::Run
                     c.forget_reads();
                 }
             }
+            // Dropping tool outputs was not enough: replace the oldest part of the conversation
+            // with a briefing (objective, directives, plan, progress) written by the model.
+            let start = context::live_start(&msgs);
+            if msgs.len() >= summary_retry_at && context::needs_summary(&msgs[start..], b) {
+                if let Some(cut) = context::plan_summary(&msgs[start..], b).map(|c| c + start) {
+                    ev(&app, &a.run_id, "notice", json!({"text":"Context filling up: summarizing earlier conversation…"}));
+                    let max_chars = (b.ctx.saturating_sub(2200) * 3).clamp(2000, 48_000);
+                    let log = context::render_for_summary(&msgs[start..cut], max_chars);
+                    match summarize(&client, &ep, &log, &ctl).await {
+                        Ok(notes) => {
+                            let summary = context::build_summary(context::collect_requests(&msgs[start..cut]), &notes, cut - start);
+                            let before = b.used(&msgs[start..]);
+                            msgs.insert(cut, summary.clone());
+                            let keep_tail = msgs.len() - cut - 1;
+                            let after = b.used(&msgs[cut..]);
+                            run.event("summary", json!({"covered": cut - start, "tokens_before": before, "tokens_after": after, "chars": notes.len()}));
+                            ev(&app, &a.run_id, "summarized", json!({"message": summary, "keep_tail": keep_tail}));
+                            ev(
+                                &app,
+                                &a.run_id,
+                                "notice",
+                                json!({"text":format!("Summarized {} earlier messages (~{before} → ~{after} tokens).", cut - start)}),
+                            );
+                            if let Some(c) = &tctx {
+                                c.forget_reads();
+                            }
+                        }
+                        Err(e) if ctl.is_cancelled() => {
+                            let _ = e;
+                            return Ok("cancelled");
+                        }
+                        Err(e) => {
+                            summary_retry_at = msgs.len() + 8;
+                            crate::log::write("warn", "agent", &format!("summary failed: {e}"), Some(&a.run_id), None);
+                            run.event("summary_failed", json!({"error": e}));
+                        }
+                    }
+                }
+            }
         }
+        let start = context::live_start(&msgs);
         let mut send: Vec<Value> = vec![json!({"role":"system","content":sys})];
-        send.extend(msgs.iter().map(strip_for_send));
+        // the newest pictures a tool returned ride along as a user message that is built here and never stored
+        let with_shots;
+        let live: &[Value] = if msgs[start..].iter().any(|m| m["ui"]["shots"].is_array()) {
+            with_shots = shots::inject(&msgs[start..], &a.chat_id, vision);
+            &with_shots
+        } else {
+            &msgs[start..]
+        };
+        send.extend(context::wire(live, &strip_for_send));
         let mut body = json!({
             "model": ep.model, "messages": send, "stream": true,
             "stream_options": {"include_usage": true}, "temperature": a.temperature,
@@ -521,7 +1165,7 @@ async fn run_loop(app: AppHandle, a: RunArgs, ctl: Arc<RunCtl>, run: &trace::Run
         // learn this model's real chars-per-token so the budget gets accurate
         let prompt_total = asm.prompt_tokens.or(asm.prompt_n.zip(asm.cache_n).map(|(p, c)| p + c));
         if let (Some(b), Some(pt)) = (budget.as_mut(), prompt_total) {
-            let sent: usize = msgs.iter().map(context::sent_chars).sum::<usize>();
+            let sent: usize = msgs[context::live_start(&msgs)..].iter().map(context::sent_chars).sum::<usize>();
             let fixed_chars = sys.len() + Value::from(tool_defs.clone()).to_string().len();
             if pt > 200 {
                 b.chars_per_token = Some((sent + fixed_chars) as f64 / pt as f64);
@@ -587,12 +1231,65 @@ async fn run_loop(app: AppHandle, a: RunArgs, ctl: Arc<RunCtl>, run: &trace::Run
             if asm.finish.as_deref() == Some("length") {
                 return Ok("length");
             }
+            if !ctl.nudges.lk().is_empty() || !ctl.notes.lk().is_empty() {
+                // a note (or a background task's result) arrived while the model was writing its answer: answer it too
+                continue;
+            }
             return Ok("done");
         }
 
         let mut cancelled = false;
-        for (id, name, args_s) in calls {
+        let mut plan_submitted = false;
+        // Read-only calls that follow each other run at the same time (batch.rs); each is recorded below in call order.
+        let mut batch: batch::Batch<Pending> = batch::Batch::new();
+        // Record the finished calls of the batch: events, the tool message, and the repeat and stuck counters.
+        macro_rules! flush_batch {
+            () => {
+                for (p, d) in batch.finish().await {
+                    let Pending { id, name, args, key, builtin } = p;
+                    let batch::Done { ok, output, extra, ms } = d;
+                    // pictures a tool returned are kept as files; the tool message only names them
+                    let shots_made = extra.as_ref().and_then(|x| x.get("shots").cloned());
+                    let extra = extra.filter(|x| x.get("shots").is_none());
+                    if ctl.is_cancelled() {
+                        cancelled = true;
+                    }
+                    plan_submitted |= ok && name == "submit_plan";
+                    fails.record(ok, &output);
+                    seen.done(&key, ok && makes_changes(&name, &args, builtin, &mcp_ro));
+                    let args_short: String = args.to_string().chars().take(400).collect();
+                    run.event(
+                        "tool",
+                        json!({
+                            "name": name, "args": args_short, "ok": ok, "ms": ms, "out_chars": output.len(),
+                            "error": (!ok).then(|| output.chars().take(300).collect::<String>()),
+                            "change": extra.as_ref().map(|c| json!({"path": c["path"], "kind": c["kind"], "added": c["added"], "removed": c["removed"]})),
+                        }),
+                    );
+                    if !ok && !cancelled {
+                        crate::log::write("warn", "agent", &format!("{name} failed: {}", output.chars().take(200).collect::<String>()), Some(&a.run_id), None);
+                    }
+                    ev(&app, &a.run_id, "tool_result", json!({"call_id":id,"ok":ok,"output":output,"ms":ms,"change":extra}));
+                    let mut ui = json!({"ok":ok,"ms":ms,"cancelled":cancelled});
+                    if let Some(s) = shots_made {
+                        ui["shots"] = s;
+                    }
+                    match extra {
+                        Some(x) if x.get("plan").is_some() => ui["plan"] = x["plan"].clone(),
+                        Some(x) if x.get("plan_doc").is_some() => ui["plan_doc"] = x["plan_doc"].clone(),
+                        Some(x) => ui["change"] = x,
+                        None => {}
+                    }
+                    let tm = json!({"role":"tool","tool_call_id":id,"name":name,"content":output,"ui":ui});
+                    msgs.push(tm.clone());
+                    emit_msg(&app, &ctl, &a.run_id, &tm);
+                }
+            };
+        }
+        let n_calls = calls.len();
+        for (call_no, (id, name, args_s)) in calls.into_iter().enumerate() {
             if cancelled || ctl.is_cancelled() {
+                flush_batch!();
                 cancelled = true;
                 let tm = json!({"role":"tool","tool_call_id":id,"name":name,"content":CANCELLED_TOOL,"ui":{"ok":false,"cancelled":true}});
                 msgs.push(tm.clone());
@@ -603,50 +1300,182 @@ async fn run_loop(app: AppHandle, a: RunArgs, ctl: Arc<RunCtl>, run: &trace::Run
             if let (Some(props), true) = (tool_props(&tool_defs, &name), args.is_object()) {
                 toolparse::normalize_args(&mut args, &props);
             }
+            let key = format!("{name}\u{1}{args}");
+            // Anything but a read waits for the reads before it to be recorded (it may depend on what they found, and a
+            // read after it must see its change). So does a repeat of a call still waiting: the repeat is counted
+            // and its answer can say "unchanged".
+            let parallel = batch::is_parallel_read(&name);
+            if !parallel || batch.any(|p| p.key == key) {
+                flush_batch!();
+            }
             ev(&app, &a.run_id, "tool_start", json!({"call_id":id,"name":name,"args":args}));
             let t0 = Instant::now();
-            let key = format!("{name}\u{1}{args}");
-            let n_seen = {
-                let c = seen.entry(key).or_insert(0);
-                *c += 1;
-                *c
-            };
+            let n_seen = seen.count(&key);
+            // what it looks at, counted across list_dir, read_file and shell commands that only look
+            let look = if args.is_object() { look_check(&name, &args, &mut seen) } else { LookCheck::default() };
             let builtin = tools::is_builtin(&name);
+            // a file tool on a path outside the workspace: the user decides first (external-file protection), then
+            // the tool may use that path for the rest of the run
+            let mut outside_denied = false;
+            let mut outside_asked = false;
+            if let (Some(c), true) = (&tctx, builtin && known.contains(&name) && args.is_object() && !ctl.is_cancelled()) {
+                if let Some(p) = tools::outside_path(&name, &args, c) {
+                    let warn = format!("This reaches outside the workspace: {}.", p.display());
+                    let ok = (!ctl.headless && !gate.protect_external) || {
+                        outside_asked = true;
+                        let preview = json!({"kind":"outside","path":p.display().to_string(),"warn":warn,"noscope":true});
+                        await_permission(&app, &agent, &ctl, &a.run_id, &id, &name, &args, Some(preview)).await
+                    };
+                    if ok {
+                        c.allow_outside(p);
+                    } else {
+                        outside_denied = true;
+                    }
+                }
+            }
             // file changes are worked out before asking, so a bad edit fails fast and a good one
             // is shown to the user as a diff
             let planned = match (&tctx, builtin && tools::needs_approval(&name) && name != "run_shell") {
                 (Some(c), true) if args.is_object() => Some(tools::plan(&name, &args, c).map(|ch| ch.preview())),
                 _ => None,
             };
-            let (ok, output, extra) = if !known.contains(&name) {
+            // an optional server's tool: it must exist (the server is started to find out) before anyone is asked about it
+            let lazy_err: Option<String> = if name == "mcp_call" && args.is_object() && known.contains(&name) && !outside_denied {
+                let (s, t) = target(&args);
+                if !lazy.iter().any(|(n, _)| n == s) {
+                    Some(format!("'{s}' is not an optional tool server. Available: {}.", lazy.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ")))
+                } else if mcp.tool(s, t).is_some() {
+                    None
+                } else {
+                    match mcp.ensure_started(s).await {
+                        Err(e) => Some(e),
+                        Ok(()) => mcp.tool(s, t).is_none().then(|| format!("{s} has no tool '{t}'. Use discover_tools to see its tools.")),
+                    }
+                }
+            } else {
+                None
+            };
+            // set when a read-only tool was started in the background instead of waited for
+            let mut running = None;
+            let (ok, mut output, extra) = if !known.contains(&name) {
                 (false, format!("Unknown tool '{name}'. Available tools: {}.", known.iter().cloned().collect::<Vec<_>>().join(", ")), None)
             } else if !args.is_object() {
                 (false, format!("Arguments must be a JSON object; could not parse: {}", args_s.chars().take(300).collect::<String>()), None)
+            } else if let Some(other) = mixed_up_call(&name, &args, &known) {
+                (false, format!("These are not {name}'s arguments: they look like a call to {other}. Call {other} itself, with its own arguments."), None)
+            } else if outside_denied {
+                (false, if ctl.is_cancelled() { CANCELLED_TOOL.to_string() } else { DENIED.to_string() }, None)
+            } else if let Some(msg) = &look.refuse {
+                (false, msg.clone(), None)
             } else if n_seen > REPEAT_LIMIT {
                 (false, format!("You already called {name} with these exact arguments {} times; the result will not change. Try a different approach or answer the user.", n_seen - 1), None)
+            } else if let Some(e) = &lazy_err {
+                (false, e.clone(), None)
+            } else if (plan_mode || ask_mode) && name == "mcp_call" && !lazy_read_only(&mcp, target(&args).0, target(&args).1) {
+                (false, "Plan and ask mode only allow tools that look; this one can change things.".to_string(), None)
             } else if let Some(Err(e)) = &planned {
                 (false, e.clone(), None)
             } else if let Some(d) = (name == "run_shell").then(|| policy::denied_by(args["command"].as_str().unwrap_or(""), &perms.shell_deny)).flatten() {
                 (false, format!("Blocked: the command matches \"{d}\" on the user's shell deny list. Do not retry it; find another way or ask the user."), None)
             } else {
-                let risky = if builtin { tools::needs_approval(&name) } else { !mcp_ro.contains(&name) };
+                // an optional server's tool is judged as the tool it reaches (server__tool), not as "mcp_call"
+                let gate_name = tools::effective_name(&name, &args);
+                let (risky, always_ask) = if name == "mcp_call" {
+                    let (s, t) = target(&args);
+                    (!lazy_read_only(&mcp, s, t), playwright::always_ask(t))
+                } else if builtin {
+                    (tools::needs_approval(&name), false)
+                } else {
+                    (!mcp_ro.contains(&name), playwright::always_ask(name.rsplit("__").next().unwrap_or("")))
+                };
                 let cmd = args["command"].as_str().unwrap_or("");
                 let dangerous = name == "run_shell" && policy::is_dangerous(cmd);
-                let trusted = perms.trusted.contains(&policy::trust_key(&name, &a.workspace));
-                let shell_ok = name == "run_shell" && policy::allowed_by(cmd, &perms.shell_allow);
-                let pre_ok =
-                    !risky || (!dangerous && (a.auto_approve || trusted || shell_ok || agent.always.lk().contains(&(a.chat_id.clone(), name.clone()))));
+                let trusted = perms.trusted.contains(&policy::trust_key(&gate_name, &a.workspace));
+                let outside_cmd = (name == "run_shell").then(|| policy::outside_reason(cmd, &a.workspace)).flatten();
+                let paths = ["path", "from", "to"].iter().filter_map(|k| args[*k].as_str()).collect::<Vec<_>>();
+                let facts = CallFacts {
+                    name: &gate_name,
+                    builtin,
+                    risky,
+                    outside: outside_cmd.as_deref(),
+                    dangerous,
+                    dotfile: builtin && paths.iter().any(|p| is_dotfile(p)),
+                    allowed: trusted || agent.always.lk().contains(&(a.chat_id.clone(), gate_name.clone())),
+                    listed: name == "run_shell" && policy::allowed_by(cmd, &perms.shell_allow),
+                    always_ask,
+                };
+                // asked already about the outside path: one question per call
+                let ask = if outside_asked { None } else { gate.check(&facts) };
                 let mut preview = planned.as_ref().and_then(|p| p.as_ref().ok()).cloned();
                 if name == "run_shell" {
                     preview = Some(json!({"kind":"shell","command":cmd,"dangerous":dangerous,"prefix":policy::suggest_prefix(cmd)}));
                 }
-                let allowed = pre_ok || await_permission(&app, &agent, &ctl, &a.run_id, &id, &name, &args, preview).await;
+                if always_ask && preview.is_none() {
+                    preview = Some(json!({"kind":"mcp"}));
+                }
+                if let (Some(w), Some(p)) = (ask.as_ref().filter(|w| !w.is_empty()), preview.as_mut().filter(|p| p.is_object())) {
+                    p["warn"] = json!(w);
+                    p["noscope"] = json!(dangerous || outside_cmd.is_some() || always_ask);
+                }
+                // the card names the tool reached and shows its own arguments
+                let shown_args = if name == "mcp_call" { args["arguments"].clone() } else { args.clone() };
+                let allowed = ask.is_none() || await_permission(&app, &agent, &ctl, &a.run_id, &id, &gate_name, &shown_args, preview).await;
                 if ctl.is_cancelled() {
                     (false, CANCELLED_TOOL.to_string(), None)
                 } else if !allowed {
-                    (false, "The user denied this tool call.".to_string(), None)
+                    (false, DENIED.to_string(), None)
+                } else if crate::web::is_web(&name) && !perms.web_tools {
+                    (false, "Web search is turned off in Settings → Agent; do not call web tools.".to_string(), None)
+                } else if crate::web::is_web(&name) {
+                    match crate::web::run(&name, &args, &perms.brave_key, tier.max_out()).await {
+                        Ok(o) => (true, o, None),
+                        Err(e) => (false, e, None),
+                    }
+                } else if name == "ask_user" {
+                    let q = args["question"].as_str().unwrap_or("").trim();
+                    if q.is_empty() {
+                        (false, "give a question to ask".to_string(), None)
+                    } else {
+                        match await_answer(&app, &agent, &ctl, &a.run_id, &id, q, &ask_options(&args)).await {
+                            Some(ans) => (true, format!("The user answered: {ans}"), None),
+                            None if ctl.is_cancelled() => (false, CANCELLED_TOOL.to_string(), None),
+                            None => (
+                                false,
+                                "Nobody can answer right now. Choose the most reasonable option yourself, say which one you chose, and carry on.".to_string(),
+                                None,
+                            ),
+                        }
+                    }
+                } else if name == "discover_tools" {
+                    let q = args["query"].as_str().unwrap_or("");
+                    match mcp.discover(args["server"].as_str().unwrap_or(""), q, args["max"].as_u64().map(|n| n as usize)).await {
+                        Ok(o) => (true, o, None),
+                        Err(e) => (false, e, None),
+                    }
+                } else if name == "mcp_call" {
+                    let (s, t) = target(&args);
+                    // some models send the arguments as a JSON string
+                    let inner = match args.get("arguments") {
+                        Some(Value::String(j)) => toolparse::repair_json(j).unwrap_or(Value::Null),
+                        Some(v) => v.clone(),
+                        None => json!({}),
+                    };
+                    match mcp.call_lazy(s, t, inner).await {
+                        Ok(o) => mcp_result(o, &a.chat_id, vision, tier.max_out()),
+                        Err(e) => (false, e, None),
+                    }
                 } else if builtin {
                     match &tctx {
+                        // it passed every check above: start it and carry on with the next call
+                        Some(c) if parallel => {
+                            let (ctx, tool, targs) = (c.clone(), name.clone(), args.clone());
+                            running = Some(tokio::spawn(async move {
+                                let t = Instant::now();
+                                let r = tools::run(&tool, &targs, &ctx).await;
+                                (r, t.elapsed().as_millis() as u64)
+                            }));
+                            (true, String::new(), None)
+                        }
                         Some(c) => match tools::run(&name, &args, c).await {
                             Ok(o) => (true, o.text, o.ui),
                             Err(e) => (false, e, None),
@@ -655,40 +1484,46 @@ async fn run_loop(app: AppHandle, a: RunArgs, ctl: Arc<RunCtl>, run: &trace::Run
                     }
                 } else {
                     match mcp.call(&name, args.clone()).await {
-                        Ok(o) => (true, trunc_out(o, tier.max_out()), None),
+                        Ok(o) => mcp_result(o, &a.chat_id, vision, tier.max_out()),
                         Err(e) => (false, e, None),
                     }
                 }
             };
+            // a shell command that only looked: say what to use instead; places seen too often: say so
+            if ok && running.is_none() {
+                for extra_line in [&look.hint, &look.note].into_iter().flatten() {
+                    output.push_str("\n\n");
+                    output.push_str(extra_line);
+                }
+            }
+            // every so many steps: where do you stand? (on the last result of the step, so the run goes on)
+            if running.is_none() && call_no + 1 == n_calls {
+                if let Some(note) = progress_note(turn, a.max_turns.max(1)) {
+                    output.push_str("\n\n");
+                    output.push_str(&note);
+                }
+            }
             let ms = t0.elapsed().as_millis() as u64;
-            if ctl.is_cancelled() {
-                cancelled = true;
+            let outcome = match running {
+                Some(handle) => batch::Outcome::Running(handle),
+                None => batch::Outcome::Ready(batch::Done { ok, output, extra, ms }),
+            };
+            batch.push(Pending { id, name, args, key, builtin }, outcome);
+            // a read waits for the next call in case that is a read too; anything else is recorded at once
+            if !parallel {
+                flush_batch!();
             }
-            let args_short: String = args.to_string().chars().take(400).collect();
-            run.event(
-                "tool",
-                json!({
-                    "name": name, "args": args_short, "ok": ok, "ms": ms, "out_chars": output.len(),
-                    "error": (!ok).then(|| output.chars().take(300).collect::<String>()),
-                    "change": extra.as_ref().map(|c| json!({"path": c["path"], "kind": c["kind"], "added": c["added"], "removed": c["removed"]})),
-                }),
-            );
-            if !ok && !cancelled {
-                crate::log::write("warn", "agent", &format!("{name} failed: {}", output.chars().take(200).collect::<String>()), Some(&a.run_id), None);
-            }
-            ev(&app, &a.run_id, "tool_result", json!({"call_id":id,"ok":ok,"output":output,"ms":ms,"change":extra}));
-            let mut ui = json!({"ok":ok,"ms":ms,"cancelled":cancelled});
-            match extra {
-                Some(x) if x.get("plan").is_some() => ui["plan"] = x["plan"].clone(),
-                Some(x) => ui["change"] = x,
-                None => {}
-            }
-            let tm = json!({"role":"tool","tool_call_id":id,"name":name,"content":output,"ui":ui});
-            msgs.push(tm.clone());
-            emit_msg(&app, &ctl, &a.run_id, &tm);
         }
+        flush_batch!();
         if cancelled {
             return Ok("cancelled");
+        }
+        if plan_submitted {
+            return Ok("plan");
+        }
+        if fails.stuck() {
+            run.event("stuck", json!({"failed_in_a_row": STUCK_AFTER}));
+            return Ok("stuck");
         }
     }
     Ok("max_turns")
@@ -696,7 +1531,7 @@ async fn run_loop(app: AppHandle, a: RunArgs, ctl: Arc<RunCtl>, run: &trace::Run
 
 #[tauri::command]
 pub async fn agent_run(app: AppHandle, agent: State<'_, Agent>, args: RunArgs) -> Result<(), String> {
-    let ctl = Arc::new(RunCtl::default());
+    let ctl = Arc::new(RunCtl { chat_id: args.chat_id.clone(), ..Default::default() });
     agent.runs.lk().insert(args.run_id.clone(), ctl.clone());
     let run_id = args.run_id.clone();
     let app2 = app.clone();
@@ -738,6 +1573,23 @@ pub(crate) async fn run_headless(app: &AppHandle, args: RunArgs) -> (Result<&'st
     agent.runs.lk().remove(&run_id);
     let transcript = std::mem::take(&mut *ctl.transcript.lk());
     (r, transcript)
+}
+
+/// Add a note to a running run: the model reads it before its next step. Fails when the run has ended,
+/// so the caller can send it as a normal message instead.
+#[tauri::command]
+pub fn agent_nudge(agent: State<'_, Agent>, run_id: String, text: String) -> Result<(), String> {
+    let text = text.trim().to_string();
+    if text.is_empty() {
+        return Err("empty note".into());
+    }
+    let runs = agent.runs.lk();
+    let c = runs.get(&run_id).ok_or("the run has finished")?;
+    if c.is_cancelled() {
+        return Err("the run was stopped".into());
+    }
+    c.nudges.lk().push(text);
+    Ok(())
 }
 
 #[tauri::command]
@@ -800,6 +1652,78 @@ pub fn permission_reply(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn auto_run_asks_only_outside_the_workspace() {
+        let auto = Gate { run_mode: "auto", protect_external: true, protect_delete: true, protect_dotfiles: true, protect_mcp: true, ask_file_edits: false };
+        let shell = |cmd_outside: Option<&'static str>| CallFacts { name: "run_shell", builtin: true, risky: true, outside: cmd_outside, ..Default::default() };
+        let edit = |dotfile| CallFacts { name: "edit_file", builtin: true, risky: true, dotfile, ..Default::default() };
+        // after Build: commands and edits in the workspace just run
+        assert_eq!(auto.check(&shell(None)), None);
+        assert_eq!(auto.check(&edit(false)), None);
+        assert_eq!(auto.check(&CallFacts { name: "read_file", builtin: true, ..Default::default() }), None);
+        // what still asks: outside the workspace, damage, deletes, dotfiles, MCP tools
+        assert!(auto.check(&shell(Some("it uses C:\\x"))).unwrap().contains("outside the workspace"));
+        assert!(auto.check(&CallFacts { name: "run_shell", builtin: true, risky: true, dangerous: true, ..Default::default() }).is_some());
+        assert!(auto.check(&CallFacts { name: "delete_file", builtin: true, risky: true, ..Default::default() }).is_some());
+        assert!(auto.check(&edit(true)).is_some());
+        assert!(auto.check(&CallFacts { name: "mcp_write", risky: true, ..Default::default() }).is_some());
+        // protections off: outside the workspace is like inside
+        let open = Gate { protect_external: false, protect_mcp: false, ..auto };
+        assert_eq!(open.check(&shell(Some("it uses C:\\x"))), None);
+        assert_eq!(open.check(&CallFacts { name: "mcp_write", risky: true, ..Default::default() }), None);
+        // allow list: listed commands run, others ask; "always allow" from a prompt counts
+        let list = Gate { run_mode: "allowlist", ..open };
+        assert_eq!(list.check(&CallFacts { listed: true, ..shell(None) }), None);
+        assert!(list.check(&shell(None)).is_some());
+        assert_eq!(list.check(&CallFacts { allowed: true, ..shell(None) }), None);
+        let ask = Gate { run_mode: "ask", ..list };
+        assert!(ask.check(&CallFacts { listed: true, ..shell(None) }).is_some());
+        assert!(is_dotfile(".env") && is_dotfile("a/.git/config") && !is_dotfile("./app/x.py") && !is_dotfile("../x"));
+    }
+
+    #[test]
+    fn plan_mode_only_allows_read_only_tools() {
+        let ro: HashSet<String> = ["mcp_search".to_string()].into();
+        for n in ["read_file", "list_dir", "glob", "grep", "code_map", "submit_plan", "mcp_search"] {
+            assert!(plan_mode_allows(n, &ro), "{n}");
+        }
+        for n in ["write_file", "edit_file", "edit_lines", "move_file", "delete_file", "run_shell", "update_plan", "mcp_delete_everything"] {
+            assert!(!plan_mode_allows(n, &ro), "{n}");
+        }
+        assert!(PLAN_PROMPT.contains("submit_plan") && PLAN_REQUEST_HINT.contains("approval"));
+    }
+
+    #[test]
+    fn user_images_are_sent_as_image_parts() {
+        let png = "data:image/png;base64,iVBORw0KGgo=";
+        let m = json!({"role":"user","content":"what is this?","ui":{"images":[png, "file:///etc/passwd"]}});
+        let sent = strip_for_send(&m);
+        assert!(sent.get("ui").is_none());
+        let parts = sent["content"].as_array().expect("content becomes a list of parts");
+        assert_eq!(parts.len(), 2); // the text and the one real data URL; anything else is dropped
+        assert_eq!(parts[0], json!({"type":"text","text":"what is this?"}));
+        assert_eq!(parts[1], json!({"type":"image_url","image_url":{"url":png}}));
+        let only = strip_for_send(&json!({"role":"user","content":"","ui":{"images":[png]}}));
+        assert_eq!(only["content"].as_array().unwrap().len(), 1);
+        assert_eq!(strip_for_send(&json!({"role":"user","content":"hi"}))["content"], "hi");
+        assert_eq!(strip_for_send(&json!({"role":"assistant","content":"hi","ui":{"images":[png]}}))["content"], "hi");
+    }
+
+    #[test]
+    fn pictures_cost_context_and_survive_a_summary() {
+        let png = "data:image/png;base64,AAAA";
+        let plain = json!({"role":"user","content":"hello"});
+        let with = json!({"role":"user","content":"hello","ui":{"images":[png, png]}});
+        assert_eq!(context::sent_chars(&with), context::sent_chars(&plain) + 2 * context::IMAGE_CHARS);
+        let summary = context::build_summary(vec!["earlier".into()], "notes", 3);
+        let live = vec![summary, with];
+        let w = context::wire(&live, &strip_for_send);
+        assert_eq!(w.len(), 1);
+        let parts = w[0]["content"].as_array().unwrap();
+        assert!(parts[0]["text"].as_str().unwrap().contains("## Current request"));
+        assert_eq!(parts.len(), 4); // briefing, the text, two pictures
+    }
+
     use super::*;
 
     #[test]
@@ -870,6 +1794,49 @@ mod tests {
     }
 
     #[test]
+    fn spots_a_call_wrapped_in_another_tool() {
+        let known: HashSet<String> = ["edit_file", "run_shell", "read_file"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(mixed_up_call("edit_file", &json!({"run_shell": "python - <<'EOF'\nEOF"}), &known), Some("run_shell"));
+        assert_eq!(mixed_up_call("edit_file", &json!({"path": "a", "edits": []}), &known), None);
+        assert_eq!(mixed_up_call("read_file", &json!({"read_file": "a"}), &known), None);
+    }
+
+    #[test]
+    fn the_same_call_after_an_edit_is_not_a_repeat() {
+        let mut g = RepeatGuard::default();
+        let run = "run_shell\u{1}python t.py";
+        for _ in 0..2 {
+            assert!(g.count(run) <= REPEAT_LIMIT);
+            g.done(run, true);
+        }
+        // a third identical run with nothing changed in between: refused
+        assert!(g.count(run) > REPEAT_LIMIT);
+        // ...but after a successful edit it is the point of the edit
+        g.done("edit_file\u{1}x", true);
+        assert_eq!(g.count(run), 1);
+        // a failed edit changed nothing
+        g.done(run, true);
+        g.count(run);
+        g.done("edit_file\u{1}y", false);
+        assert_eq!(g.count(run), 3);
+    }
+
+    #[test]
+    fn four_failures_in_a_row_mean_stuck() {
+        let mut f = FailStreak::default();
+        for _ in 0..3 {
+            f.record(false, "old_string not found");
+        }
+        f.record(false, DENIED); // the user said no: not the model going in circles
+        assert!(!f.stuck());
+        f.record(true, "ok");
+        for _ in 0..STUCK_AFTER {
+            f.record(false, "missing string argument 'path'");
+        }
+        assert!(f.stuck());
+    }
+
+    #[test]
     fn classifies_engine_errors() {
         assert!(matches!(classify_status(503, "Loading model"), EngineErr::Transient(_)));
         assert!(matches!(classify_status(429, "slow down"), EngineErr::Transient(_)));
@@ -878,5 +1845,281 @@ mod tests {
         assert!(matches!(classify_status(401, "bad key"), EngineErr::Fatal(_)));
         assert_eq!(backoff(0), Duration::from_secs(1));
         assert_eq!(backoff(2), Duration::from_secs(4));
+    }
+}
+
+#[cfg(test)]
+mod look_tests {
+    use super::*;
+
+    /// One call as the loop makes it: counted by key and by what it looks at, then recorded as done (these only look).
+    fn step(seen: &mut RepeatGuard, name: &str, args: Value) -> LookCheck {
+        let key = format!("{name}{args}");
+        seen.count(&key);
+        let look = look_check(name, &args, seen);
+        seen.done(&key, false);
+        look
+    }
+    fn shell(cmd: &str) -> Value {
+        json!({ "command": cmd })
+    }
+
+    /// The thirteen calls of the saved chat that showed the problem, in order (the folders were listed six times).
+    #[test]
+    fn the_real_run_is_caught_at_the_end_and_noted_on_the_way() {
+        let mut s = RepeatGuard::default();
+        for p in [".", "webapp", "app", "jobs"] {
+            let l = step(&mut s, "list_dir", json!({ "path": p }));
+            assert_eq!(l, LookCheck::default(), "the first look at {p} says nothing");
+        }
+        step(&mut s, "read_file", json!({ "path": "webapp/README.md" }));
+        let c6 = step(&mut s, "run_shell", shell("Get-ChildItem -Recurse -Depth 2 -Name | Where-Object { $_ -notmatch 'a|b' } | Select-Object -First 80"));
+        assert!(c6.refuse.is_none() && c6.note.is_none(), "{c6:?}");
+        assert!(c6.hint.as_deref().is_some_and(|h| h.contains("list_dir")), "a shell command that only looked is told about the tools");
+        let c7 = step(&mut s, "run_shell", shell("Get-ChildItem -Recurse -Depth 3 -Name jobs,tooling,common,skeletons,app,.harness | Select-Object -First 60"));
+        assert!(c7.refuse.is_none() && c7.note.is_none(), "second look at jobs and app is still fine: {c7:?}");
+        let c9 = step(
+            &mut s,
+            "run_shell",
+            shell("Get-ChildItem -Recurse jobs,common,skeletons,app,.harness -Name | Select-Object -First 40; echo ---; Get-Content app/requirements.txt"),
+        );
+        assert!(c9.refuse.is_none(), "it also reads a file not read before, so it runs");
+        let n9 = c9.note.expect("jobs and app have been listed three times now");
+        assert!(n9.contains("jobs") && n9.contains("app") && n9.contains("were") && !n9.contains("tooling"), "{n9}");
+        let c10 = step(&mut s, "run_shell", shell("Get-ChildItem -Recurse jobs -Name; echo ---; Get-Content tooling/links.py -TotalCount 30"));
+        assert!(c10.refuse.is_none() && c10.note.as_deref().is_some_and(|n| n.contains("jobs") && n.contains("was")), "{c10:?}");
+        let c11 = step(
+            &mut s,
+            "run_shell",
+            shell("Get-ChildItem -Recurse common,skeletons,jobs,app -Name -Force | Select-Object -First 30; echo ---; Get-Content webapp/requirements.txt"),
+        );
+        assert!(c11.refuse.is_none() && c11.note.is_some());
+        let c12 = step(
+            &mut s,
+            "run_shell",
+            shell("Get-ChildItem jobs/01_build -Recurse -Force | Select-Object FullName,Length; echo ---; Get-Content vendor-tool/settings.ini -TotalCount 10"),
+        );
+        assert!(c12.refuse.is_none() && c12.note.is_none(), "a new folder and a new file: nothing to say: {c12:?}");
+        // the thirteenth only lists the same four folders again, for the fifth time or more
+        let c13 = step(&mut s, "run_shell", shell("Get-ChildItem -Recurse jobs -Force | Select-Object FullName,Length; echo ---; Get-ChildItem common,skeletons -Force | Select-Object Name,Length; echo ---; Get-ChildItem app -Force | Select-Object Name,Length"));
+        let why = c13.refuse.expect("nothing new in it: it is not run");
+        assert!(why.contains("jobs") && why.contains("nothing has changed"), "{why}");
+    }
+
+    #[test]
+    fn a_change_starts_the_counting_again() {
+        let mut s = RepeatGuard::default();
+        for _ in 0..4 {
+            step(&mut s, "list_dir", json!({ "path": "src" }));
+        }
+        assert!(look_check("run_shell", &shell("Get-ChildItem src"), &mut s).refuse.is_some(), "listed again and again with nothing changed");
+        // the model changes a file: what is in the folder may be different now
+        s.count("edit");
+        s.done("edit", true);
+        let l = look_check("run_shell", &shell("Get-ChildItem src"), &mut s);
+        assert!(l.refuse.is_none() && l.note.is_none(), "after a change it may look again: {l:?}");
+    }
+
+    #[test]
+    fn list_dir_read_file_and_the_shell_count_as_one_place() {
+        let mut s = RepeatGuard::default();
+        for _ in 0..3 {
+            step(&mut s, "read_file", json!({ "path": "Config/Settings.TOML" }));
+        }
+        let r = look_check("run_shell", &shell("Get-Content config\\settings.toml"), &mut s);
+        assert!(r.refuse.is_some(), "read three times with read_file, then once more with the shell: {r:?}");
+        let mut s = RepeatGuard::default();
+        step(&mut s, "list_dir", json!({ "path": "jobs/" }));
+        step(&mut s, "list_dir", json!({ "path": "./jobs" }));
+        let third = look_check("run_shell", &shell("dir jobs"), &mut s);
+        assert!(third.refuse.is_some(), "jobs/, ./jobs and dir jobs are the same folder: {third:?}");
+    }
+
+    #[test]
+    fn only_a_call_that_can_change_something_restarts_the_counting() {
+        let ro: HashSet<String> = ["web__read".to_string()].into();
+        let chg = |n: &str, a: Value, builtin: bool| makes_changes(n, &a, builtin, &ro);
+        assert!(!chg("run_shell", shell("Get-ChildItem -Recurse jobs; echo ---; Get-Content a.txt"), true), "only looking");
+        assert!(chg("run_shell", shell("npm test"), true));
+        assert!(chg("run_shell", shell("Get-ChildItem | Remove-Item"), true));
+        assert!(chg("run_shell", shell("Get-ChildItem > out.txt"), true));
+        for n in ["edit_file", "write_file", "edit_lines", "move_file", "delete_file"] {
+            assert!(chg(n, json!({ "path": "a" }), true), "{n}");
+        }
+        for n in ["read_file", "list_dir", "glob", "grep", "code_map"] {
+            assert!(!chg(n, json!({ "path": "a" }), true), "{n}");
+        }
+        assert!(chg("web__write", json!({}), false) && !chg("web__read", json!({}), false), "tools of a server: unless known to only read");
+    }
+
+    #[test]
+    fn only_commands_that_look_are_judged() {
+        let mut s = RepeatGuard::default();
+        for cmd in ["npm test", "git status", "cargo build", "Get-ChildItem | Remove-Item", "python -m pytest"] {
+            for _ in 0..5 {
+                assert_eq!(look_check("run_shell", &shell(cmd), &mut s), LookCheck::default(), "{cmd}");
+            }
+        }
+        // a background command and other tools are not looked at either
+        for _ in 0..5 {
+            assert_eq!(look_check("run_shell", &json!({ "command": "Get-ChildItem", "background": true }), &mut s), LookCheck::default());
+            assert_eq!(look_check("glob", &json!({ "pattern": "*.rs" }), &mut s), LookCheck::default());
+            assert_eq!(look_check("edit_file", &json!({ "path": "a" }), &mut s), LookCheck::default());
+        }
+    }
+
+    #[test]
+    fn a_list_dir_that_repeats_is_refused_and_one_elsewhere_is_not() {
+        let mut s = RepeatGuard::default();
+        for _ in 0..2 {
+            assert!(look_check("list_dir", &json!({ "path": "docs" }), &mut s).refuse.is_none());
+        }
+        assert!(look_check("list_dir", &json!({ "path": "docs" }), &mut s).refuse.is_some());
+        assert!(look_check("list_dir", &json!({ "path": "src" }), &mut s).refuse.is_none());
+        assert!(look_check("list_dir", &json!({}), &mut s).refuse.is_none(), "no path means the workspace folder");
+    }
+
+    #[test]
+    fn the_model_is_steered_towards_the_dedicated_tools_before_it_chooses() {
+        let defs = tools::schemas(tools::Tier::Medium).iter().map(|d| d.to_string()).collect::<Vec<_>>().join(" ");
+        let sh = tools::schemas(tools::Tier::Medium).into_iter().find(|d| d["function"]["name"] == "run_shell").unwrap().to_string();
+        assert!(sh.contains("list_dir") && sh.contains("read_file") && sh.contains("need no approval"), "{sh}");
+        assert!(defs.contains("run_shell"));
+    }
+}
+
+#[cfg(test)]
+mod lazy_tests {
+    use super::*;
+
+    fn open_gate() -> Gate<'static> {
+        Gate { run_mode: "auto", protect_external: true, protect_delete: true, protect_dotfiles: true, protect_mcp: false, ask_file_edits: false }
+    }
+
+    #[test]
+    fn the_two_meta_tools_are_small_fixed_and_name_no_browser_tool() {
+        let defs = tools::lazy_schemas();
+        let names: Vec<&str> = defs.iter().map(|d| d["function"]["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["discover_tools", "mcp_call"]);
+        let json = Value::from(defs.clone()).to_string();
+        // about 200 tokens at 3.5 characters each: a fixed cost whatever the servers offer
+        assert!(json.len() < 1400, "{} chars", json.len());
+        assert!(!json.contains("browser_") && !json.contains("playwright"));
+        assert_eq!(json, Value::from(tools::lazy_schemas()).to_string(), "byte-identical every time: the engine keeps its prompt");
+    }
+
+    #[test]
+    fn the_unsafe_browser_tool_asks_even_when_everything_is_allowed() {
+        let ask = |tool: &str, allowed: bool| {
+            let facts = CallFacts {
+                name: "playwright__x",
+                risky: !playwright::is_read_only(tool),
+                allowed,
+                always_ask: playwright::always_ask(tool),
+                ..Default::default()
+            };
+            open_gate().check(&facts)
+        };
+        // protect_mcp is off and the run mode is auto: an ordinary browser click runs, the unsafe one still asks
+        assert_eq!(ask("browser_click", false), None);
+        assert!(ask("browser_run_code_unsafe", false).is_some());
+        // an "always allow" given earlier does not carry over to it
+        assert!(ask("browser_run_code_unsafe", true).is_some());
+        // looking never asks
+        assert_eq!(ask("browser_snapshot", false), None);
+        assert_eq!(ask("browser_take_screenshot", false), None);
+    }
+
+    #[test]
+    fn an_mcp_call_is_judged_as_the_tool_it_reaches() {
+        let call = json!({"server":"playwright","tool":"browser_click","arguments":{}});
+        assert_eq!(tools::effective_name("mcp_call", &call), "playwright__browser_click");
+        assert_eq!(tools::effective_name("read_file", &json!({"path":"a"})), "read_file");
+        let none = HashSet::new();
+        assert!(makes_changes("mcp_call", &call, false, &none));
+        assert!(!makes_changes("mcp_call", &json!({"server":"playwright","tool":"browser_snapshot"}), false, &none));
+        assert!(!makes_changes("mcp_call", &json!({"server":"x","tool":"read_thing"}), false, &["x__read_thing".to_string()].into()));
+    }
+
+    #[test]
+    fn a_picture_from_a_tool_is_kept_as_a_file_and_the_message_names_it() {
+        let o = crate::mcp::CallOut { text: "taken".into(), images: vec![crate::mcp::Image { mime: "image/png".into(), data: shots::encode_b64(b"png") }] };
+        let (ok, text, extra) = mcp_result(o.clone(), "agent-test", true, 10_000);
+        assert!(ok && text.starts_with("taken") && text.contains("follow in the next message"));
+        let name = extra.unwrap()["shots"][0].as_str().unwrap().to_string();
+        assert!(shots::data_url("agent-test", &name).is_some());
+        assert!(!text.contains("cG5n"), "the picture's bytes are not in the tool message");
+        shots::delete_chat("agent-test");
+        // a model that cannot read pictures is told to use text, and nothing is kept
+        let (_, text, extra) = mcp_result(o, "agent-test", false, 10_000);
+        assert!(text.contains("cannot read images") && extra.is_none());
+    }
+}
+
+#[cfg(test)]
+mod working_tests {
+    use super::*;
+
+    #[test]
+    fn a_progress_check_comes_every_twenty_steps_and_a_warning_before_the_limit() {
+        let due: Vec<u32> = (0..100).filter(|t| progress_note(*t, 500).is_some()).collect();
+        assert_eq!(due, [19, 39, 59, 79, 99], "steps 20, 40, 60 ... (0-based turn 19, 39 ...)");
+        let n = progress_note(19, 500).unwrap();
+        assert!(n.contains("step 20 of at most 500") && n.contains("failed twice") && n.contains("ask_user"), "{n}");
+        // two steps before the limit: finish up (and that wins over a check on the same step)
+        let w = progress_note(57, 60).unwrap();
+        assert!(w.contains("step 58 of at most 60") && w.contains("what is done"), "{w}");
+        assert!(progress_note(58, 60).is_none() && progress_note(56, 60).is_none());
+        let both = progress_note(19, 22).unwrap();
+        assert!(both.contains("the run stops soon"), "{both}");
+        // a tiny limit (a test run) gets no warning
+        assert!(progress_note(1, 4).is_none());
+    }
+
+    #[test]
+    fn the_workspace_prompt_has_the_sections_and_the_working_rules() {
+        let p = workspace_prompt("D:/w", "PowerShell");
+        for s in ["Workspace folder: D:/w", "Shell: PowerShell.", "\nLooking:", "\nChanging:", "\nRunning:", "\nWorking:"] {
+            assert!(p.contains(s), "missing {s:?}");
+        }
+        for rule in [
+            "thin version working end to end",
+            "call screenshot with its address",
+            "failed twice",
+            "ask_user",
+            "Report only what the tool output showed",
+            "what is done, what is not",
+            "not by tuning against several",
+        ] {
+            assert!(p.contains(rule), "missing rule {rule:?}");
+        }
+        // the earlier rules are still there
+        for old in ["list_dir, glob, grep and read_file", "edit_lines", "outline=true", "append=true", "background=true", "HTTP 429 or 503"] {
+            assert!(p.contains(old), "lost {old:?}");
+        }
+        assert!(p.len() < 3200, "{} chars: a small model reads all of it on every turn", p.len());
+    }
+
+    #[test]
+    fn ask_user_options_are_short_strings_at_most_four() {
+        let long = "x".repeat(300);
+        let args = json!({"question":"q","options":["a", " b ", "", 5, long, "d", "e"]});
+        let o = ask_options(&args);
+        assert_eq!(o.len(), 4);
+        assert_eq!((o[0].as_str(), o[1].as_str()), ("a", "b"));
+        assert_eq!(o[2].len(), 120);
+        assert!(ask_options(&json!({"question":"q"})).is_empty());
+    }
+
+    #[test]
+    fn ask_user_is_a_tool_that_needs_no_approval_and_may_be_used_in_plan_mode() {
+        let def = tools::ask_schema();
+        assert_eq!(def["function"]["name"], "ask_user");
+        assert_eq!(def["function"]["parameters"]["required"], json!(["question"]));
+        assert!(tools::is_builtin("ask_user") && !tools::needs_approval("ask_user"));
+        // looking at a page changes nothing: no approval, and fine in plan and ask mode
+        assert!(tools::is_builtin("screenshot") && !tools::needs_approval("screenshot") && plan_mode_allows("screenshot", &HashSet::new()));
+        assert!(plan_mode_allows("ask_user", &HashSet::new()));
+        assert!(!crate::batch::is_parallel_read("ask_user"), "it waits for a person: nothing runs beside it");
     }
 }

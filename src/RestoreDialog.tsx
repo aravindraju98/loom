@@ -43,7 +43,7 @@ export function RestoreDialog() {
   const conflicts = changes.filter((p) => p.conflict);
   const hasFiles = changes.some((p) => p.action !== "skip");
   // what the user sees as messages: their prompts and the assistant's replies, not tool results
-  const later = chat.value.messages.slice(req.index).filter((m) => m.role !== "tool" && (m.role === "user" || m.content)).length;
+  const later = chat.value.messages.slice(req.index).filter((m) => m.role !== "tool" && m.role !== "summary" && (m.role === "user" || m.content)).length;
   const text = stripAttachments(msg?.content ?? "").replace(/\s+/g, " ").trim();
   const quote = text.length > 80 ? `${text.slice(0, 78).trimEnd()}…` : text;
 

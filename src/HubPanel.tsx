@@ -4,6 +4,7 @@ import { api, fmtBytes } from "./api";
 import type { HfGroup, HfList, HfModel } from "./api";
 import { Icon } from "./icons";
 import { downloads, saveSettings, settings } from "./state";
+import { PolyStorePanel } from "./PolyStorePanel";
 
 /** "3d ago", "2mo ago" */
 function ago(iso?: string): string {
@@ -214,6 +215,32 @@ export function HubPanel() {
         />
         <div class="hint">Stored in Windows Credential Manager. Only sent to huggingface.co.</div>
       </details>
+    </div>
+  );
+}
+
+type Source = "gguf" | "polystrata";
+const source = signal<Source>("gguf");
+
+/** Two kinds of download: any GGUF for llama.cpp, or one of the models PolyStrata supports, set up by PolyStrata. */
+export function DownloadPage() {
+  const src = source.value;
+  return (
+    <div class="download-page">
+      <div class="segmented dl-source" role="tablist" aria-label="Download source">
+        <button role="tab" aria-selected={src === "gguf"} class={src === "gguf" ? "on" : ""} onClick={() => (source.value = "gguf")}>
+          Any GGUF model · llama.cpp
+        </button>
+        <button role="tab" aria-selected={src === "polystrata"} class={src === "polystrata" ? "on" : ""} onClick={() => (source.value = "polystrata")}>
+          PolyStrata models
+        </button>
+      </div>
+      <p class="hint dl-blurb">
+        {src === "gguf"
+          ? "Any GGUF from Hugging Face. These run on llama.cpp. PolyStrata only runs the models in its own catalog, set up by its installer: get those from PolyStrata models."
+          : "Only the models your PolyStrata supports. Its installer downloads them, checks them and writes the config PolyStrata needs; whether each fits is PolyStrata's own check of this PC."}
+      </p>
+      {src === "gguf" ? <HubPanel /> : <PolyStorePanel />}
     </div>
   );
 }

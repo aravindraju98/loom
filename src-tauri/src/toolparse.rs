@@ -249,9 +249,55 @@ const ALIASES: &[(&str, &[&str])] = &[
     ("new_text", &["text", "content", "replacement", "code"]),
 ];
 
+/// Split `a</parameter>\n<parameter=b>\nB` out of one string value. The engine's XML tool-call parser sometimes leaves
+/// the next parameter (or a repeat of the same one) inside a value, and then an edit's old_string can never match.
+/// Returns the value's own text and the (name, value) pairs that followed, or None when the text is not of that shape.
+fn split_leaked(s: &str) -> Option<(String, Vec<(String, String)>)> {
+    const CLOSE: &str = "</parameter>";
+    let cut = s.find(CLOSE)?;
+    let own = s[..cut].strip_suffix('\n').unwrap_or(&s[..cut]).to_string();
+    let mut rest = &s[cut + CLOSE.len()..];
+    let mut more = Vec::new();
+    loop {
+        let t = rest.trim_start();
+        if t.is_empty() {
+            return Some((own, more));
+        }
+        let t = t.strip_prefix("<parameter=")?;
+        let gt = t.find('>')?;
+        let name = t[..gt].trim().to_string();
+        if name.is_empty() || name.contains(char::is_whitespace) {
+            return None;
+        }
+        let body = &t[gt + 1..];
+        let body = body.strip_prefix('\n').unwrap_or(body);
+        let (val, next) = match body.find(CLOSE) {
+            Some(i) => (&body[..i], &body[i + CLOSE.len()..]),
+            None => (body, ""),
+        };
+        more.push((name, val.strip_suffix('\n').unwrap_or(val).to_string()));
+        rest = next;
+    }
+}
+
+fn repair_leaked_params(o: &mut Map<String, Value>) {
+    let keys: Vec<String> = o.keys().cloned().collect();
+    for k in keys {
+        let Some((own, more)) = o.get(&k).and_then(|v| v.as_str()).and_then(split_leaked) else { continue };
+        o.insert(k.clone(), Value::String(own));
+        for (name, val) in more {
+            // a repeat of the same parameter is the model's corrected value; another parameter fills a gap only
+            if name == k || o.get(&name).and_then(|v| v.as_str()).is_none_or(|s| s.is_empty()) {
+                o.insert(name, Value::String(val));
+            }
+        }
+    }
+}
+
 /// Rename aliased keys to the names in `schema_props` and coerce scalar types to match.
 pub fn normalize_args(args: &mut Value, schema_props: &Map<String, Value>) {
     let Some(o) = args.as_object_mut() else { return };
+    repair_leaked_params(o);
     for (canon, aliases) in ALIASES {
         if !schema_props.contains_key(*canon) || o.contains_key(*canon) {
             continue;
@@ -302,6 +348,24 @@ mod tests {
         assert_eq!(repair_json("```json\n{\"a\":2}\n```").unwrap(), json!({"a":2}));
         assert_eq!(repair_json("Sure: {\"a\":3} done").unwrap(), json!({"a":3}));
         assert_eq!(repair_json("").unwrap(), json!({}));
+    }
+
+    #[test]
+    fn splits_parameters_leaked_into_a_value() {
+        let props = json!({"path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"}});
+        let props = props.as_object().unwrap();
+        // seen in practice: old_string given twice, the parser kept both inside one value
+        let mut a = json!({"path":"a.py","new_string":"y","old_string":"x = 1\n</parameter>\n<parameter=old_string>\nx = 1\n"});
+        normalize_args(&mut a, props);
+        assert_eq!(a, json!({"path":"a.py","new_string":"y","old_string":"x = 1"}));
+        // the next parameter swallowed into this one
+        let mut b = json!({"path":"a.py\n</parameter>\n<parameter=old_string>\nx\n</parameter>\n<parameter=new_string>\ny\n</parameter>"});
+        normalize_args(&mut b, props);
+        assert_eq!(b, json!({"path":"a.py","old_string":"x","new_string":"y"}));
+        // text that merely mentions the tag is left alone
+        let mut c = json!({"path":"a.html","new_string":"see </parameter> here"});
+        normalize_args(&mut c, props);
+        assert_eq!(c["new_string"], "see </parameter> here");
     }
 
     #[test]

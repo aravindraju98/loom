@@ -1,6 +1,7 @@
 import { RestoreDialog } from "./RestoreDialog";
 import { restoreReq } from "./state";
 import { ConfirmHost } from "./ui/Confirm";
+import { TextMenuHost } from "./ui/TextMenu";
 import { Toasts } from "./ui/Toasts";
 import { Workbench } from "./workbench/Workbench";
 
@@ -10,6 +11,7 @@ export function App() {
       <Workbench />
       {restoreReq.value && <RestoreDialog />}
       <ConfirmHost />
+      <TextMenuHost />
       <Toasts />
     </>
   );

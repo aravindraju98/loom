@@ -55,6 +55,45 @@ pub fn suggest_prefix(cmd: &str) -> String {
     }
 }
 
+/// Why a command reaches outside the workspace, or None when it stays inside: it installs or changes things for the
+/// whole system or user, or names a path outside the workspace folder. In Auto mode this is what still asks.
+pub fn outside_reason(cmd: &str, workspace: &str) -> Option<String> {
+    static SYS: OnceLock<Regex> = OnceLock::new();
+    static ABS: OnceLock<Regex> = OnceLock::new();
+    static UP: OnceLock<Regex> = OnceLock::new();
+    let sys = SYS.get_or_init(|| {
+        Regex::new(
+            r"(?ix)
+            \b(winget|choco|scoop)\s+(install|uninstall|upgrade|remove)\b
+            | \bpip3?(\.exe)?\s+(install|uninstall)\b | \b-m\s+pip\s+(install|uninstall)\b
+            | \bnpm\s+(i|install|uninstall|add|remove|rm)\b[^\n;|]*\s(-g|--global)\b | \b(yarn|pnpm)\s+(global\s+add|add\s+-g)\b
+            | \bcargo\s+install\b | \bgo\s+install\b | \bdotnet\s+tool\s+install\b[^\n;|]*\s(-g|--global)\b | \binstall-(module|package|script)\b
+            | \bsetx\b | \breg(\.exe)?\s+(add|delete|import)\b | \b(hklm|hkcu):
+            | \[environment\]::setenvironmentvariable | -verb\s+runas\b | \bmsiexec\b | \bnew-service\b | \bschtasks\b
+            | \$env:(userprofile|appdata|localappdata|programfiles|programdata|windir|systemroot|temp|tmp|home)\b | %(userprofile|appdata|localappdata|programfiles|programdata|windir|systemroot|temp|tmp)%
+            ",
+        )
+        .unwrap()
+    });
+    if let Some(m) = sys.find(cmd) {
+        return Some(format!("it changes or uses things outside the workspace ({})", m.as_str().trim()));
+    }
+    let ws = workspace.replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
+    let abs = ABS.get_or_init(|| Regex::new(r#"(?i)(?:^|[\s'"=(,;:>])((?:[a-z]:[\\/]|\\\\|~[\\/])[^\s'";|)<>]*)"#).unwrap());
+    for c in abs.captures_iter(cmd) {
+        let p = c[1].replace('/', "\\").to_ascii_lowercase();
+        let p = p.trim_end_matches('\\');
+        if ws.is_empty() || !(p == ws || p.starts_with(&format!("{ws}\\"))) {
+            return Some(format!("it uses {}, outside the workspace", &c[1]));
+        }
+    }
+    let up = UP.get_or_init(|| Regex::new(r#"(?:^|[\s'"=(,;])(\.\.(?:[\\/][^\s'";|)]*)?)(?:$|[\s'";|)])"#).unwrap());
+    if let Some(c) = up.captures(cmd) {
+        return Some(format!("it uses {}, which may be outside the workspace", &c[1]));
+    }
+    None
+}
+
 pub fn trust_key(tool: &str, workspace: &str) -> String {
     format!("{tool}@{}", workspace.trim_end_matches(['\\', '/']).to_ascii_lowercase())
 }
@@ -62,6 +101,36 @@ pub fn trust_key(tool: &str, workspace: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spots_commands_that_reach_outside_the_workspace() {
+        let ws = r"D:\Project";
+        for inside in [
+            r"python app\_smoke_test.py",
+            r"cd D:\Project; python -m py_compile app/main.py",
+            r"Move-Item 'D:\Project\requirements.txt' 'D:/Project/app/requirements.txt' -Force",
+            r#"python -c "import requests; requests.get('https://api.example.org/v1/items/')""#,
+            "npm install && npm test",
+            "python -m venv .venv",
+            "echo '...'",
+        ] {
+            assert_eq!(outside_reason(inside, ws), None, "{inside}");
+        }
+        for outside in [
+            "pip install -r requirements.txt",
+            "winget install --id Gyan.FFmpeg -e",
+            "npm install -g typescript",
+            r"Get-Content 'C:\Users\me\AppData\Roaming\harness\skills\x.md'",
+            r"Copy-Item a.txt D:\Other\b.txt",
+            r#"Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet""#,
+            r"python ..\other\x.py",
+            "cd ..",
+            r"Remove-Item D:\ProjectOld -Recurse",
+            "setx PATH foo",
+        ] {
+            assert!(outside_reason(outside, ws).is_some(), "{outside}");
+        }
+    }
 
     #[test]
     fn flags_destructive_commands() {

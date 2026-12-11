@@ -1,14 +1,13 @@
 import { Fragment } from "preact";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { signal } from "@preact/signals";
-import { open as pickFolder } from "@tauri-apps/plugin-dialog";
 import { api } from "../api";
 import type { FsEntry } from "../api";
 import { Icon } from "../icons";
-import { agentTouched, attachments, errText, saveSettings, settings, toast } from "../state";
+import { agentTouched, attachments, errText, settings, toast } from "../state";
 import { confirmDialog } from "../ui/Confirm";
 import { FileIcon, FolderIcon } from "./fileIcons";
-import { active, changedDirs, closeFile, fsTick, onRenamed, openFile, revealPath, tabs } from "./state";
+import { active, changedDirs, closeFile, fsTick, onRenamed, openFile, openWorkspace, revealPath, tabs } from "./state";
 
 const k = (p: string) => p.toLowerCase();
 const parentOf = (p: string) => p.replace(/[\\/][^\\/]*$/, "");
@@ -254,10 +253,7 @@ export function Explorer() {
     return s;
   }, [touched, ws]);
 
-  const choose = async () => {
-    const dir = await pickFolder({ directory: true, multiple: false, defaultPath: ws || undefined });
-    if (typeof dir === "string") await saveSettings({ workspace: dir });
-  };
+  const choose = () => openWorkspace();
 
   if (!ws) {
     return (
@@ -321,13 +317,14 @@ export function Explorer() {
   return (
     <aside class="explorer" aria-label="Explorer">
       <div class="pane-head">
-        <span class="pane-title ellipsis" title={ws}>{ws.split("\\").pop()}</span>
+        {/* the folder's name is in the title bar already */}
+        <span class="pane-title ellipsis" title={ws}>Files</span>
         <span class="spacer" />
         <button class="icon-btn sm" title="New file" aria-label="New file" onClick={() => (editing.value = { mode: "new", dir: targetDir(), isDir: false })}><Icon name="plus" size={14} /></button>
         <button class="icon-btn sm" title="New folder" aria-label="New folder" onClick={() => (editing.value = { mode: "new", dir: targetDir(), isDir: true })}><Icon name="folder" size={14} /></button>
         <button class="icon-btn sm" title="Refresh" aria-label="Refresh" onClick={() => { for (const d of Object.keys(children.value)) void loadDir(d); }}><Icon name="refresh" size={14} /></button>
         <button class="icon-btn sm" title="Collapse folders" aria-label="Collapse folders" onClick={() => (expanded.value = new Set())}><Icon name="chevron" size={14} /></button>
-        <button class="icon-btn sm" title="Open another folder" aria-label="Open another folder" onClick={() => void choose()}><Icon name="search" size={14} /></button>
+        <button class="icon-btn sm" title="Open another folder (Ctrl+O)" aria-label="Open another folder" onClick={() => void choose()}><Icon name="folderOpen" size={14} /></button>
       </div>
       <div class="explorer-filter">
         <input placeholder="Filter files" aria-label="Filter files" value={filter} onInput={(e) => setFilter((e.target as HTMLInputElement).value)} />

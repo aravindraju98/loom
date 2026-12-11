@@ -1,23 +1,41 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod agent;
+mod batch;
+mod bgtasks;
+mod browser;
 mod checkpoint;
+mod codemap;
 mod context;
 mod engine;
 mod eval;
+mod frames;
 mod fsx;
 mod gguf;
 mod hf;
 mod log;
 mod mcp;
 mod models;
+mod platform;
+mod playwright;
 mod policy;
+mod polystore;
+mod procjob;
+mod runtimes;
+mod sandbox;
+mod shellview;
+mod shots;
+mod skills;
 mod store;
+mod sysmem;
 mod textfile;
+mod themes;
 mod toolparse;
 mod tools;
 mod trace;
 mod util;
+mod web;
+mod winfx;
 
 use std::sync::Arc;
 use tauri::{Manager, RunEvent};
@@ -25,16 +43,20 @@ use tauri::{Manager, RunEvent};
 fn main() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .manage(engine::Engine::default())
         .manage(Arc::new(mcp::Mcp::default()))
         .manage(agent::Agent::default())
         .manage(hf::Hf::default())
+        .manage(runtimes::Runtimes::default())
+        .manage(polystore::PolyStore::default())
         .invoke_handler(tauri::generate_handler![
             store::settings_get,
             store::settings_set,
             store::settings_patch,
             store::chat_list,
             store::chat_load,
+            store::chat_search,
             store::chat_save,
             store::chat_delete,
             store::chat_rename,
@@ -44,6 +66,27 @@ fn main() {
             engine::engine_log,
             engine::engine_load,
             engine::engine_unload,
+            sysmem::mem_info,
+            sandbox::sandbox_capabilities,
+            web::web_test,
+            bgtasks::bg_list,
+            bgtasks::bg_stop,
+            bgtasks::bg_take,
+            runtimes::llama_latest,
+            runtimes::llama_builds,
+            runtimes::llama_install,
+            runtimes::llama_remove,
+            runtimes::llama_version,
+            runtimes::polystrata_latest,
+            runtimes::polystrata_installs,
+            runtimes::polystrata_update,
+            runtimes::runtime_cancel,
+            polystore::poly_catalog,
+            polystore::poly_install_plan,
+            polystore::poly_install_start,
+            polystore::poly_install_status,
+            polystore::poly_install_cancel,
+            winfx::window_glass,
             engine::provider_models,
             hf::hf_search,
             hf::hf_browse,
@@ -52,6 +95,7 @@ fn main() {
             hf::hf_cancel,
             agent::agent_run,
             agent::agent_cancel,
+            agent::agent_nudge,
             agent::permission_reply,
             checkpoint::checkpoint_plan,
             checkpoint::checkpoint_restore,
@@ -74,7 +118,17 @@ fn main() {
             mcp::mcp_get_config,
             mcp::mcp_save_config,
             mcp::mcp_reload,
+            mcp::mcp_stop,
+            agent::ask_reply,
+            playwright::playwright_preset,
             fsx::fs_list,
+            fsx::fs_find,
+            skills::skills_list,
+            skills::skill_install,
+            skills::skill_remove,
+            skills::skill_reveal,
+            themes::theme_catalog,
+            themes::theme_download,
             fsx::fs_read,
             fsx::fs_reveal,
             fsx::fs_open,
@@ -87,6 +141,7 @@ fn main() {
         ])
         .setup(|app| {
             log::init(app.handle().clone());
+            bgtasks::init(app.handle().clone());
             log::info("app", &format!("Harness {} started", env!("CARGO_PKG_VERSION")));
             // panics in background tasks would otherwise vanish in a windowed release build
             let prev = std::panic::take_hook();
@@ -96,8 +151,14 @@ fn main() {
             }));
             let handle = app.handle().clone();
             let mcp = app.state::<Arc<mcp::Mcp>>().inner().clone();
+            mcp::spawn_idle_sweeper(mcp.clone());
             tauri::async_runtime::spawn(async move {
                 mcp.reload(handle).await;
+            });
+            // pictures a browser tool returned: kept a week, then removed
+            std::thread::spawn(|| {
+                shots::sweep(7);
+                playwright::sweep_output(7);
             });
             Ok(())
         })

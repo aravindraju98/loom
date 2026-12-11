@@ -5,7 +5,7 @@ use serde::Serialize;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Clone, Debug, Default)]
 pub struct ModelEntry {
     /// first shard path; unique id
     pub id: String,
@@ -22,6 +22,11 @@ pub struct ModelEntry {
     /// "polystrata" | "llama" (before override)
     pub auto_engine: String,
     pub profile: Option<String>,
+    /// attention shape from the GGUF header, for the load dialog's memory estimate
+    pub kv: gguf::KvShape,
+    /// MoE: experts per layer and experts used per token (0 = dense or not in the file), the load dialog's limits
+    pub experts: u64,
+    pub experts_used: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -31,8 +36,28 @@ pub struct Profile {
     pub model_file: String, // lowercase file name of the main model gguf
 }
 
+/// The PolyStrata folders in the setting: several can be given, separated by `;` (e.g. an older install
+/// beside a newer one). Each profile is started by the install it belongs to.
+pub fn polystrata_roots(setting: &str) -> Vec<PathBuf> {
+    setting.split(';').map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from).collect()
+}
+
+/// The PolyStrata install a profile belongs to: profiles live in `<install>\terminal\`.
+pub fn profile_root(profile: &str) -> Option<PathBuf> {
+    let dir = Path::new(profile).parent()?;
+    (dir.file_name()?.eq_ignore_ascii_case("terminal")).then(|| dir.parent().map(Path::to_path_buf)).flatten()
+}
+
 pub fn strata_profiles(polystrata_dir: &str) -> Vec<Profile> {
-    let dir = Path::new(polystrata_dir).join("terminal");
+    let mut out = vec![];
+    for root in polystrata_roots(polystrata_dir) {
+        out.extend(strata_profiles_in(&root));
+    }
+    out
+}
+
+fn strata_profiles_in(root: &Path) -> Vec<Profile> {
+    let dir = root.join("terminal");
     let mut out = vec![];
     for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
         let p = e.path();
@@ -157,6 +182,9 @@ pub fn scan(settings: &store::Settings) -> Vec<ModelEntry> {
             engine,
             auto_engine: auto_engine.into(),
             profile: profile.map(|p| p.path.to_string_lossy().into_owned()),
+            kv: info.kv,
+            experts: info.expert_count.unwrap_or(0),
+            experts_used: info.expert_used.unwrap_or(0),
         });
     }
     out.sort_by_key(|a| a.name.to_lowercase());
@@ -189,6 +217,13 @@ pub async fn models_scan() -> Result<Vec<ModelEntry>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn several_polystrata_folders() {
+        assert_eq!(polystrata_roots(r" D:\PolyStrata ; D:\PolyStrata2;"), vec![PathBuf::from(r"D:\PolyStrata"), PathBuf::from(r"D:\PolyStrata2")]);
+        assert_eq!(profile_root(r"D:\PolyStrata2\terminal\strata-qwen4.json"), Some(PathBuf::from(r"D:\PolyStrata2")));
+        assert_eq!(profile_root(r"C:\elsewhere\strata-x.json"), None);
+    }
+
     #[test]
     fn shard_parse() {
         assert_eq!(shard_of("Model-Q2_0-00002-of-00005.gguf"), Some((2, 5)));

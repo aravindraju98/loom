@@ -129,10 +129,13 @@ export function FileIcon({ name, size = 16 }: { name: string; size?: number }) {
       </svg>
     );
   }
-  const fs = k.label.length >= 3 ? 6.4 : k.label.length === 2 ? 8.6 : 11;
+  // letters on a small tinted square: every type has the same size and weight, however long its label
+  const n = k.label.length;
+  const fs = n >= 3 ? 6.2 : n === 2 ? 7.6 : 9.5;
   return (
     <svg class="ficon" width={size} height={size} viewBox="0 0 16 16" aria-hidden="true">
-      <text x="8" y={k.label.length >= 3 ? 10.8 : 11.6} text-anchor="middle" font-size={fs} font-weight="700" font-family="var(--font)" fill={k.color} letter-spacing="-0.2">
+      <rect x="0.5" y="1.5" width="15" height="13" rx="3.2" fill={k.color} fill-opacity="0.16" />
+      <text x="8" y={n >= 3 ? 10.3 : n === 2 ? 10.8 : 11.4} text-anchor="middle" font-size={fs} font-weight="700" font-family="var(--font)" fill={k.color} letter-spacing={n >= 3 ? "-0.3" : "0"}>
         {k.label}
       </text>
     </svg>

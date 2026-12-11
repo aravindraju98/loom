@@ -14,6 +14,8 @@ serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "process", "io-util", "time", "sync", "macros", "fs"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 futures-util = "0.3"
+# URL host types for the web tools (already in the tree through reqwest)
+url = "2"
 ignore = "0.4"
 globset = "0.4"
 regex = "1"
@@ -23,3 +25,24 @@ sha2 = "0.10"
 keyring = { version = "3", features = ["windows-native"] }
 notify = "8"
 trash = "5"
+# code map: symbol index across the workspace
+tree-sitter = "0.27"
+tree-sitter-python = "0.25"
+tree-sitter-javascript = "0.25"
+tree-sitter-typescript = "0.23"
+tree-sitter-rust = "0.24"
+tree-sitter-go = "0.25"
+tree-sitter-java = "0.23"
+tree-sitter-c = "0.24"
+tree-sitter-cpp = "0.23"
+tree-sitter-c-sharp = "0.24"
+tauri-plugin-notification = "2"
+
+# process groups and signals for ending child processes (already in the tree)
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# free VRAM / RAM for the load dialog (already in the tree through Tauri)
+[target.'cfg(windows)'.dependencies]
+window-vibrancy = "0.8.1"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Dxgi", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_Security", "Win32_System_SystemInformation", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_UI_Controls", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

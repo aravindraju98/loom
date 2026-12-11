@@ -6,6 +6,7 @@ import { emit } from "@tauri-apps/api/event";
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import type { Chat, LogEntry, Msg, Settings } from "../api";
 
+let polyJob: import("../api").PolyJob | null = null;
 const WS = "D:\\Projects\\demo-app";
 const now = Date.now();
 
@@ -15,10 +16,11 @@ const settings: Settings = {
   llama_server: "C:\\llama.cpp\\llama-server.exe",
   workspace: WS,
   ctx: 16384,
-  max_turns: 25,
+  max_turns: 60,
   auto_approve: false,
   temperature: 0.7,
   system_prompt: "You are a helpful assistant running locally.",
+  code_map: true,
   engine_overrides: {},
   serve_on_network: false,
   api_key: "",
@@ -32,9 +34,29 @@ const settings: Settings = {
   llama_extra_args: "",
   providers: [],
   hf_token: "",
+  web_tools: true,
+  bg_autorun: true,
+  ask_file_edits: false,
+  run_mode: "",
+  protect_external: true,
+  protect_delete: true,
+  protect_dotfiles: true,
+  protect_mcp: true,
+  brave_key: "",
   shell_allow: ["git status", "npm test"],
   shell_deny: [],
+  onboarding_done: true,
+  shell_max_processes: 512,
+  shell_max_memory_mib: 0,
   trusted: [],
+  theme: "graphite",
+  glass_tint: 55,
+  glass_color: "#0a0b0e",
+  glass_own_tint: true,
+  glass_refract: true,
+  liquid_tint: 30,
+  recent_workspaces: [WS, "D:\\Projects\\notebooks", "C:\\src\\llama.cpp"],
+  model_configs: {},
 };
 
 const diff = `--- a/src/utils/format.ts
@@ -104,6 +126,41 @@ const messages: Msg[] = [
 
 const chat: Chat = { id: "c1", title: "Fix formatBytes rounding", updated: now, messages };
 
+/** a planning chat: many look-only steps (folded into "Explored"), a plan document, its approval, then work */
+function planChat(): Chat {
+  let n = 0;
+  const call = (name: string, args: object) => ({ id: `p${++n}`, type: "function" as const, function: { name, arguments: JSON.stringify(args) } });
+  const msgs: Msg[] = [{ role: "user", content: "how can we improve the application? create a plan" }];
+  const step = (content: string, ...calls: ReturnType<typeof call>[]) => {
+    msgs.push({ role: "assistant", content, tool_calls: calls, ui: { tok_s: 38.4, tokens: 41 } });
+    for (const c of calls) msgs.push({ role: "tool", tool_call_id: c.id, content: "(file text)", ui: { ok: true, ms: 4 } });
+  };
+  step("", call("list_dir", { path: "." }), call("read_file", { path: "src/main.tsx" }));
+  step("", call("read_file", { path: "README.md" }), call("list_dir", { path: "src/utils" }));
+  step("", call("read_file", { path: "src/utils/format.ts" }));
+  step("", call("grep", { pattern: "formatBytes" }), call("read_file", { path: "src/utils/format.test.ts" }));
+  const pc = call("submit_plan", { title: "Fix formatBytes rounding", plan: "## Goal" });
+  msgs.push({ role: "assistant", content: "I've read the helper and its tests. Here is the plan.", tool_calls: [pc] });
+  msgs.push({ role: "tool", tool_call_id: pc.id, content: "saved", ui: { ok: true, ms: 17, plan_doc: { title: "Fix formatBytes rounding", path: `${WS}\\.harness\\plans\\01-fix-formatbytes.md`, rel: ".harness/plans/01-fix-formatbytes.md", state: "auto" } } });
+  msgs.push({ role: "user", content: "The plan is approved: .harness/plans/01-fix-formatbytes.md. Read the plan file first (I may have edited it), then carry it out.", ui: { checkpoint_id: "k1", approval: { mode: "auto", title: "Fix formatBytes rounding", path: `${WS}\\.harness\\plans\\01-fix-formatbytes.md`, rel: ".harness/plans/01-fix-formatbytes.md" } } });
+  step("", call("read_file", { path: ".harness/plans/01-fix-formatbytes.md" }), call("read_file", { path: "src/utils/format.ts" }));
+  step("", call("update_plan", { steps: [] }));
+  step("", call("edit_file", { path: "src/utils/format.ts" }));
+  step("", call("run_shell", { command: "npm test -- format" }));
+  step("", call("edit_file", { path: "src/utils/format.test.ts" }), call("run_shell", { command: "npm test" }));
+  // what those edits changed, for the "files changed" list
+  const diffs: Record<string, [number, number]> = { "src/utils/format.ts": [4, 3], "src/utils/format.test.ts": [12, 0] };
+  for (const m of msgs) {
+    const c = m.role === "assistant" ? m.tool_calls?.find((t) => t.function.name === "edit_file") : undefined;
+    if (!c) continue;
+    const path = JSON.parse(c.function.arguments).path as string;
+    const r = msgs.find((x) => x.role === "tool" && x.tool_call_id === c.id);
+    if (r && diffs[path]) r.ui = { ...r.ui, change: { path, kind: "edit", added: diffs[path][0], removed: diffs[path][1], diff: "" } };
+  }
+  msgs.push({ role: "assistant", content: "Step 2: rewriting the loop.", ui: { tok_s: 37.1, tokens: 12 } });
+  return { id: "c4", title: "Improve the app (plan)", updated: now - 60000, messages: msgs };
+}
+
 const logs: LogEntry[] = [
   { seq: 1, ts: now - 90_000, level: "info", source: "app", msg: "Harness 0.1.0 started" },
   { seq: 2, ts: now - 89_000, level: "info", source: "engine", msg: "loading model…" },
@@ -135,9 +192,17 @@ const run = {
   ],
 };
 
-const models = [
-  { id: "m1", name: "qwen2.5-coder-7b-instruct", arch: "qwen2", quant: "Q4_K_M", size_bytes: 4.68e9, ctx_train: 32768, moe: false, parts: [], mmproj: null, engine: "llama", auto_engine: "llama", profile: null },
-  { id: "m2", name: "Qwen3-30B-A3B-Instruct", arch: "qwen3moe", quant: "Q4_K_XL", size_bytes: 17.7e9, ctx_train: 262144, moe: true, parts: [], mmproj: null, engine: "llama", auto_engine: "llama", profile: null },
+/** Test hook: a page script can set `window.__mockData = { models, settings }` (e.g. a real library) before load. */
+const injected = (globalThis as { __mockData?: { models?: unknown[]; settings?: Partial<Settings> } }).__mockData;
+if (injected?.settings) Object.assign(settings, injected.settings);
+
+// (typed as the sample list: injected data has the same shape)
+const models = injected?.models ? (injected.models as never) : [
+  { id: "m1", name: "qwen2.5-coder-7b-instruct", arch: "qwen2", quant: "Q4_K_M", size_bytes: 4.68e9, ctx_train: 32768, moe: false, parts: [], mmproj: null, engine: "llama", auto_engine: "llama", profile: null, kv: { layers: 28, heads: 28, kv_heads: 4, embd: 3584, key_len: 0, value_len: 0, full_attn_every: 0 } },
+  { id: "m2", name: "Qwen3-30B-A3B-Instruct", arch: "qwen3moe", quant: "Q4_K_XL", size_bytes: 17.7e9, ctx_train: 262144, moe: true, parts: [], mmproj: null, engine: "llama", auto_engine: "llama", profile: null, kv: { layers: 48, heads: 32, kv_heads: 4, embd: 2048, key_len: 128, value_len: 128, full_attn_every: 0 }, experts: 128, experts_used: 8 },
+  { id: "m4", name: "strata-example-moe", arch: "qwen35moe", quant: "UD-Q4_K_XL", size_bytes: 22.1e9, ctx_train: 262144, moe: true, parts: [], mmproj: null, engine: "polystrata", auto_engine: "polystrata", profile: "C:\\Tools\\PolyStrata\\terminal\\strata-example.json", kv: { layers: 40, heads: 16, kv_heads: 2, embd: 2048, key_len: 256, value_len: 256, full_attn_every: 4 }, experts: 256, experts_used: 8 },
+  // sliding-window and looped layers (the shape read from an Inkling 2 Mini GGUF), and a 1M training context
+  { id: "m5", name: "example-looped-moe", arch: "inkling2_loop", quant: "UD-Q2_K_XL", size_bytes: 9.1e9, ctx_train: 1048576, moe: true, parts: [], mmproj: null, engine: "llama", auto_engine: "llama", profile: null, kv: { layers: 24, heads: 24, kv_heads: 8, embd: 2304, key_len: 128, value_len: 128, full_attn_every: 0, full_apps: 8, swa_apps: 40, swa_window: 1024, swa_key_len: 128, swa_value_len: 128 }, experts: 128, experts_used: 8 },
   { id: "m3", name: "gemma-3-12b-it", arch: "gemma3", quant: "Q5_K_M", size_bytes: 8.4e9, ctx_train: 131072, moe: false, parts: [], mmproj: "x", engine: "llama", auto_engine: "llama", profile: null },
 ];
 
@@ -180,6 +245,7 @@ const FORMAT_AFTER = FORMAT_BEFORE.replace(
 
 /** a small fake workspace: relative path -> content */
 const TREE: Record<string, string> = {
+  ".harness\\plans\\01-fix-formatbytes.md": "# Fix formatBytes rounding\n\n## Goal\nShow 1 MiB as 1.0 MB instead of 1024.0 KB.\n\n## Changes\n- `src/utils/format.ts`: divide before comparing, cap at TB.\n- `src/utils/format.test.ts`: add the 1 MiB and 50 MB cases.\n\n## Steps\n1. Read `format.ts` and its tests.\n2. Rewrite the loop in `formatBytes`. Check: the new tests pass.\n3. Run the whole test suite. Check: nothing else broke.\n\n## Risks and questions\n- [ ] Should 1000 bytes show as `1000 B` or `1.0 KB`?\n- [ ] Is anything else calling `formatBytes` with negative numbers?\n",
   "src\\utils\\format.ts": FORMAT_AFTER,
   "src\\utils\\format.test.ts": 'import { formatBytes } from "./format";\n\ntest("formats bytes", () => {\n  expect(formatBytes(1048576)).toBe("1.0 MB");\n});\n',
   "src\\main.tsx": 'import { render } from "preact";\nimport { App } from "./App";\n\nrender(<App />, document.getElementById("app")!);\n',
@@ -192,6 +258,65 @@ const TREE: Record<string, string> = {
   "dist\\index.js": "console.log(1);\n",
 };
 const FILES: Record<string, string> = Object.fromEntries(Object.entries(TREE).map(([r, t]) => [`${WS}\\${r}`.toLowerCase(), t]));
+
+const SKILLS: { name: string; description: string; dir: string; source: "built-in" | "installed" | "personal" | "project" }[] = [
+  { name: "icm-architect", description: "Design a process, idea or body of knowledge into an ICM (Interpretable Context Methodology) workspace, where folder structure is the agent architecture, or restructure an existing folder, repo or vault into one.", dir: "C:\\Users\\demo\\AppData\\Roaming\\harness\\skills\\built-in\\icm-architect", source: "built-in" },
+  { name: "release-notes", description: "Write release notes from the commits since the last tag.", dir: "D:\\demo-app\\.agents\\skills\\release-notes", source: "project" },
+];
+
+// Theme catalog: made-up packages, each with a dark and sometimes a light variant
+const CATALOG = [
+  ["Ember Night", "A warm dark theme with amber accents", 2_400_000, ["#17120f", "#f2a65a", "#e8d9c9"], ["#fbf6f0", "#c2622d", "#3a2c22"]],
+  ["Harbor", "Calm blues for long sessions", 860_000, ["#0f1720", "#5fb3d9", "#d4e2ec"], null],
+  ["Moss", "Muted greens, easy on the eyes", 310_000, ["#121712", "#8fbf6a", "#dbe5d3"], ["#f4f7f0", "#4f8a2b", "#25301f"]],
+  ["Neon Grid", "High contrast with bright accents", 95_000, ["#0b0b12", "#ff4fd8", "#e9e6ff"], null],
+  ["Paperback", "A soft light theme", 54_000, null, ["#f7f3ea", "#7a5cc2", "#2d2a26"]],
+].map(([name, description, downloads, dark, light]) => {
+  const slug = String(name).toLowerCase().replace(/\s+/g, "-");
+  return {
+    id: `demo.${slug}`, name: String(name), publisher: "demo", description: String(description), downloads: Number(downloads), version: "1.0.0",
+    download: `https://open-vsx.org/api/demo/${slug}/1.0.0/file/demo.${slug}-1.0.0.vsix`, icon: "",
+    variants: [dark && [`${name}`, "vs-dark", dark], light && [`${name} Light`, "vs", light]].filter(Boolean) as [string, string, string[]][],
+  };
+});
+
+/** A .vsix (a zip, files stored as they are) holding the package's colour themes. */
+function mockVsix(e: (typeof CATALOG)[number]): ArrayBuffer {
+  const files: Record<string, string> = {
+    "extension/package.json": JSON.stringify({ contributes: { themes: e.variants.map(([label, ui], i) => ({ label, uiTheme: ui, path: `./themes/${i}.json` })) } }),
+  };
+  e.variants.forEach(([label, ui, [bg, accent, fg]], i) => {
+    files[`extension/themes/${i}.json`] = JSON.stringify({
+      name: label, type: ui === "vs" ? "light" : "dark",
+      colors: { "editor.background": bg, "editor.foreground": fg, "button.background": accent, "focusBorder": accent },
+      tokenColors: [{ scope: "keyword", settings: { foreground: accent } }],
+    });
+  });
+  const enc = new TextEncoder();
+  const parts: Uint8Array[] = [];
+  const central: Uint8Array[] = [];
+  let offset = 0;
+  for (const [name, text] of Object.entries(files)) {
+    const data = enc.encode(text);
+    const n = enc.encode(name);
+    const lh = new DataView(new ArrayBuffer(30));
+    lh.setUint32(0, 0x04034b50, true); lh.setUint32(18, data.length, true); lh.setUint32(22, data.length, true); lh.setUint16(26, n.length, true);
+    parts.push(new Uint8Array(lh.buffer), n, data);
+    const ch = new DataView(new ArrayBuffer(46));
+    ch.setUint32(0, 0x02014b50, true); ch.setUint32(20, data.length, true); ch.setUint32(24, data.length, true); ch.setUint16(28, n.length, true); ch.setUint32(42, offset, true);
+    central.push(new Uint8Array(ch.buffer), n);
+    offset += 30 + n.length + data.length;
+  }
+  const size = central.reduce((s, x) => s + x.length, 0);
+  const end = new DataView(new ArrayBuffer(22));
+  const count = Object.keys(files).length;
+  end.setUint32(0, 0x06054b50, true); end.setUint16(8, count, true); end.setUint16(10, count, true); end.setUint32(12, size, true); end.setUint32(16, offset, true);
+  const all = [...parts, ...central, new Uint8Array(end.buffer)];
+  const out = new Uint8Array(all.reduce((s, x) => s + x.length, 0));
+  let p = 0;
+  for (const x of all) { out.set(x, p); p += x.length; }
+  return out.buffer;
+}
 
 function listDir(dir: string) {
   const rel = dir.length > WS.length ? dir.slice(WS.length + 1) : "";
@@ -213,18 +338,66 @@ export function installMock() {
     (cmd, args) => {
       const a = (args ?? {}) as Record<string, unknown>;
       switch (cmd) {
-        case "settings_get": return settings;
-        case "settings_patch": Object.assign(settings, a.patch); return settings;
-        case "chat_list": return [{ id: "c1", title: chat.title, updated: now }, { id: "c2", title: "Add dark mode to settings page", updated: now - 3.6e6 }, { id: "c3", title: "Explain the build pipeline", updated: now - 8.64e7 }];
-        case "chat_load": return chat;
+        case "settings_get": return { ...settings };
+        case "settings_patch": Object.assign(settings, a.patch); return { ...settings };
+        case "chat_list": return [{ id: "c1", title: chat.title, updated: now }, { id: "c2", title: "Add dark mode to settings page", updated: now - 3.6e6 }, { id: "c3", title: "Explain the build pipeline", updated: now - 8.64e7 }, { id: "c4", title: "Improve the app (plan)", updated: now - 60000 }];
+        case "chat_load": return (args as { id?: string } | undefined)?.id === "c4" ? planChat() : chat;
         case "chat_save": case "chat_delete": return null;
+        case "bg_list": return [{ id: "bg-1", command: "npm run build", running: true, exit_code: null, stopped: false, started_ms: now - 74000, secs: 74, delivered: false }];
+        case "bg_take": return [];
+        case "bg_stop": return "Stopping bg-1";
         case "models_scan": return models;
-        case "engine_status": return { state: "ready", engine: "llama", model_id: "m1", model_name: "qwen2.5-coder-7b-instruct", port: 8081, base_url: "http://127.0.0.1:8081", error: "", uptime_secs: 420 };
+        case "llama_latest": return { tag: "b13002", published: new Date().toISOString(), recommended: "vulkan", assets: [
+          { variant: "vulkan", name: "llama-b13002-bin-win-vulkan-x64.zip", size: 38.6e6, url: "", digest: "x" },
+          { variant: "cuda-13.5", name: "llama-b13002-bin-win-cuda-13.5-x64.zip", size: 234e6, url: "", digest: "x", extra: { variant: "cuda-13.5", name: "cudart", size: 426e6, url: "", digest: "x" } },
+          { variant: "rocm-10.0", name: "llama-b13002-bin-win-rocm-10.0-x64.zip", size: 315e6, url: "", digest: "x" },
+          { variant: "cpu", name: "llama-b13002-bin-win-cpu-x64.zip", size: 25e6, url: "", digest: "x" }] };
+        case "llama_builds": return [{ tag: "b11370", variant: "your own", dir: "C:\\llama.cpp", server: "C:\\llama.cpp\\llama-server.exe", managed: false, active: true }];
+        case "llama_version": return "version: 0.5.0-dev (build 11370, commit bed0a8566)";
+        case "polystrata_latest": return { tag: "v0.2.20-poly.10", published: "", url: "https://github.com/simplexai-labs/PolyStrata/releases" };
+        case "polystrata_installs": return [{ dir: "C:\\Tools\\PolyStrata", version: null, git: false, profiles: 3 }, { dir: "C:\\Tools\\PolyStrata-new", version: "v0.2.20-poly.9", git: true, profiles: 1 }];
+        case "poly_catalog": return { summary: "", contexts: [8192, 32768, 65536, 131072, 262144], context_note: "longer contexts need more VRAM (fewer experts fit on the GPU)",
+          this_pc: { ram_gb: 31.9, gpus: [{ name: "Example GPU", vram_gb: 15.9, vendor: "amd" }] },
+          recommendation: { family: "qwen36", model: "UD-Q4_K_M", title: "Qwen3.6-35B-A3B UD-Q4_K_M", context: 65536, why: "32 GB of RAM + 16 GB of VRAM: the 40 GB tier" },
+          families: [
+            { family: "qwen36", title: "Qwen3.6-35B-A3B", about: "general chat and code", experimental: false, images: true, sizes: [
+              { model: "UD-Q4_K_M", about: "4-bit, good quality", download_gb: 22.7, ram_needed_gb: 27, experimental: false, images: true, on_this_pc: "fits", installed: false, id: "q4", engine_min: null },
+              { model: "UD-Q6_K_XL", about: "6-bit, near lossless", download_gb: 32.6, ram_needed_gb: 44, experimental: false, images: true, on_this_pc: "may run slower", installed: false, id: "q6", engine_min: null }] },
+            { family: "gemma4", title: "Gemma 4 26B-A4B", about: "Google's MoE", experimental: true, images: true, sizes: [
+              { model: "UD-Q3_K_M", about: "3-bit", download_gb: 13.2, ram_needed_gb: 18, experimental: true, images: true, on_this_pc: "fits", installed: true, id: "g3", engine_min: null }] }] };
+        case "poly_install_plan": {
+          const a = (args as { args: { family: string; model: string; context?: number; gguf_dir?: string } }).args;
+          return { summary: "", plan: { title: `${a.family} ${a.model}`, family: a.family, model: a.model, context: a.context ?? 65536, images: "yes", download_gb: 22.7,
+            download_left_gb: a.gguf_dir ? 0 : 22.7, files_complete: false, partly_downloaded: false, ram: "fits", data_folder: "C:\\Tools\\PolyStrata-data",
+            model_folder: `C:\\Tools\\PolyStrata-data\\models\\${a.family}-${a.model}`, disk_free_gb: 412, disk_needed_gb: 30, disk_short: null,
+            already_installed: false, takes: "about 20-90 minutes, mostly the download" } };
+        }
+        case "poly_install_start":
+          polyJob = { running: true, result: "running", family: "qwen36", model: "UD-Q4_K_M", started: new Date().toISOString(), label: "Downloading the model",
+            parts: [{ kind: "model", name: "Model files", done_gb: 0, total_gb: 22.7, state: "downloading" }] };
+          return { summary: "started" };
+        case "poly_install_status":
+          if (polyJob?.running && polyJob.parts) {
+            const p = polyJob.parts[0];
+            p.done_gb = Math.min(p.total_gb, p.done_gb + 4);
+            if (p.done_gb >= p.total_gb) polyJob = { ...polyJob, running: false, result: "installed" };
+          }
+          return { install: polyJob, summary: "" };
+        case "poly_install_cancel":
+          if (polyJob) polyJob = { ...polyJob, running: false, result: "ended unexpectedly (no exit code recorded)", error: "stopped" };
+          return { summary: "stopped" };
+        case "window_glass": return "none";
+        case "web_test": return (a.key as string)?.length ? "Brave works: 3 results, the first is “Rust Programming Language”." : "DuckDuckGo works: 3 results, the first is “Rust Programming Language”.";
+        case "sandbox_capabilities": return { process_limit: true, memory_limit: true, confines_writes: false };
+        case "mem_info": return { gpu: "Example GPU", vram_total: 16 * 2 ** 30, vram_free: 15.1 * 2 ** 30, ram_total: 32 * 2 ** 30, ram_free: 14.2 * 2 ** 30, cpu_cores: 8, cpu_threads: 16 };
+        case "engine_status": return { state: "ready", engine: "llama", model_id: "m1", model_name: "qwen2.5-coder-7b-instruct", port: 8081, base_url: "http://127.0.0.1:8081", error: "", uptime_secs: 420, vision: true };
         case "engine_log": return logs.filter((l) => l.source === "engine").map((l) => l.msg);
         case "mcp_status": return [
-          { name: "github", transport: "stdio", state: "ready", error: "", tools: [{ name: "search_repositories", description: "Search for GitHub repositories" }] },
-          { name: "sqlite", transport: "stdio", state: "error", error: "could not start uvx: program not found", tools: [] },
+          { name: "github", transport: "stdio", state: "ready", error: "", tools: [{ name: "search_repositories", description: "Search for GitHub repositories" }], lazy: false, summary: "", pid: 0, idle_minutes: 0 },
+          { name: "sqlite", transport: "stdio", state: "error", error: "could not start uvx: program not found", tools: [], lazy: false, summary: "", pid: 0, idle_minutes: 0 },
         ];
+        case "playwright_preset": return { command: "npx", args: ["-y", "@playwright/mcp@latest", ...(a?.headless ? ["--headless"] : []), ...(a?.isolated ? ["--isolated"] : []), "--browser", "msedge"], cwd: "C:/data/browser", lazy: true, idleMinutes: 10, summary: "Headless browser inspection", detected: "msedge" };
+        case "mcp_stop": return null;
         case "mcp_get_config": return '{\n  "mcpServers": {}\n}';
         case "checkpoint_touched": return { cp1: 1 };
         case "checkpoint_plan": return [{ path: `${WS}\\src\\utils\\format.ts`, action: "restore", conflict: false, added: 3, removed: 4 }];
@@ -243,6 +416,39 @@ export function installMock() {
         ];
         case "eval_results": return [evalBatch("qwen2.5-coder-7b-instruct-q4_k_m", now - 3.6e6, [true, true, false, true, true, true]), evalBatch("gemma-3-12b-it-Q5_K_M", now - 8.64e7, [true, false, false, true, true, true])];
         case "fs_list": return listDir(String(a.path));
+        case "fs_find": {
+          const q = String(a.query ?? "").toLowerCase();
+          const fits = (r: string) => { let i = 0; for (const ch of r.toLowerCase()) if (ch === q[i]) i++; return i === q.length; };
+          return Object.keys(TREE).filter(fits).slice(0, Number(a.limit ?? 8)).map((r) => ({ path: `${WS}\\${r}`, rel: r.replace(/\\/g, "/") }));
+        }
+        case "chat_search": {
+          const q = String(a.query ?? "").toLowerCase();
+          return q.includes("round") ? [{ id: "c4", title: "Improve the app (plan)", updated: now - 60000, snippet: "…the helper and its tests. Fix formatBytes rounding so 1536 shows as 1.5 KB…" }] : [];
+        }
+        case "agent_nudge": return null;
+        case "skills_list": {
+          const off = new Set(settings.skills_off ?? []);
+          return SKILLS.map((s) => ({ ...s, enabled: !off.has(s.name) }));
+        }
+        case "skill_install": {
+          if (!/github\.com\/[\w.-]+\/[\w.-]+/.test(String(a.url))) throw "Give a GitHub link, like https://github.com/owner/repo";
+          const name = String(a.url).replace(/\/+$/, "").split("/").pop()!;
+          SKILLS.splice(1, 0, { name, description: "A skill installed in the demo.", dir: `C:\\Users\\demo\\AppData\\Roaming\\harness\\skills\\installed\\${name}`, source: "installed" });
+          return [name];
+        }
+        case "skill_remove": { const i = SKILLS.findIndex((s) => s.dir === a.dir); if (i >= 0) SKILLS.splice(i, 1); return null; }
+        case "skill_reveal": return null;
+        case "theme_catalog": {
+          const q = String(a.query ?? "").toLowerCase();
+          const list = CATALOG.filter((e) => !q || `${e.name} ${e.description}`.toLowerCase().includes(q));
+          const from = Number(a.offset ?? 0);
+          return { total: list.length, entries: list.slice(from, from + 24) };
+        }
+        case "theme_download": {
+          const e = CATALOG.find((x) => x.download === a.url);
+          if (!e) throw "Download failed: 404";
+          return mockVsix(e);
+        }
         case "fs_open": {
           const p = String(a.path);
           const t = FILES[p.toLowerCase()];

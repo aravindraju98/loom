@@ -1,11 +1,13 @@
 import { useEffect, useState } from "preact/hooks";
 import { api, fmtBytes } from "./api";
+import { PLAYWRIGHT, playwrightState, withPlaywright, type PlaywrightState } from "./playwrightConfig";
 import {
-  engine, loadError, loadModel, mcp, models, modelsLoading, refreshMcp, refreshModels, saveSettings, scanError,
+  engine, loadError, loadModel, mcp, models, modelsLoading, openSettings, refreshMcp, refreshModels, saveSettings, scanError,
   settings, unloadModel,
 } from "./state";
 
 import { Icon } from "./icons";
+import { openLoadDialog } from "./loadDialogState";
 import { RemoteEndpoints } from "./ServerPanel";
 
 const ENGINE_LABEL: Record<string, string> = { polystrata: "PolyStrata", llama: "llama.cpp", openai: "remote" };
@@ -56,6 +58,13 @@ export function ModelsPanel() {
                 {m.quant} · {fmtBytes(m.size_bytes)}{m.moe ? " · MoE" : ""}
                 {m.mmproj ? <> · <Icon name="eye" size={11} /></> : null}
               </div>
+              {m.moe && !m.profile && (
+                <div class="hint small">
+                  No PolyStrata config for this model in your PolyStrata folders.{" "}
+                  <button class="link-btn" onClick={() => openSettings("download")}>Set it up</button> or add the PolyStrata folder that has it in{" "}
+                  <button class="link-btn" onClick={() => openSettings("agent")}>Agent settings</button>.
+                </div>
+              )}
             </div>
             <select
               class="mini"
@@ -64,9 +73,12 @@ export function ModelsPanel() {
               title="Engine that runs this model"
               aria-label="Engine"
             >
-              <option value="polystrata" disabled={!m.profile}>PolyStrata</option>
+              <option value="polystrata" disabled={!m.profile}>{m.profile ? "PolyStrata" : "PolyStrata (not set up)"}</option>
               <option value="llama">llama.cpp</option>
             </select>
+            <button class="icon-btn" title="Load options (context, KV cache, GPU layers…)" aria-label={`Load options for ${m.name}`} onClick={() => openLoadDialog(m)}>
+              <Icon name="settings" />
+            </button>
             {active ? (
               <button class="icon-btn danger" title="Unload" aria-label="Unload" onClick={() => void unloadModel()}><Icon name="stop" /></button>
             ) : (
@@ -84,6 +96,68 @@ export function ModelsPanel() {
 }
 
 /* ---------------- MCP ---------------- */
+
+/** Settings → MCP: the browser (Playwright) switch. It edits mcp.json for you; the editor below stays for everything else. */
+function BrowserCard({ onSaved }: { onSaved: (text: string) => void }) {
+  const [st, setSt] = useState<PlaywrightState>({ on: false, headless: true, isolated: true });
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+  const [seen, setSeen] = useState("");
+  useEffect(() => { void api.mcpGetConfig().then((c) => setSt(playwrightState(c))).catch((e) => setErr(String(e))); }, []);
+  const server = mcp.value.find((s) => s.name === PLAYWRIGHT);
+
+  // the latest saved config is edited, not the editor's text: unsaved edits there are not overwritten
+  const apply = async (next: PlaywrightState) => {
+    setBusy(true);
+    setErr("");
+    try {
+      const cur = await api.mcpGetConfig();
+      const preset = next.on ? await api.playwrightPreset(next.headless, next.isolated) : null;
+      if (preset && typeof preset.detected === "string") setSeen(preset.detected);
+      const out = withPlaywright(cur, preset);
+      await api.mcpSaveConfig(out);
+      onSaved(out);
+      setSt(next);
+      await refreshMcp();
+    } catch (e) {
+      setErr(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const status = !st.on ? "off" : !server ? "…" : server.state === "ready" ? `running${server.pid ? ` (process ${server.pid})` : ""}` : server.state === "connecting" ? "starting…" : server.state === "error" ? "error" : "idle: starts when the agent asks";
+  return (
+    <div class="model browser-card">
+      <div class="row">
+        <div class="model-title grow">Browser (Playwright)</div>
+        <span class={`pill ${server?.state === "ready" ? "ready" : server?.state === "error" ? "error" : server?.state === "connecting" ? "loading" : ""}`} aria-live="polite">{status}</span>
+      </div>
+      <div class="model-meta">Lets the agent open a web page it built and look at it: accessibility snapshot, screenshots, console messages and network requests. Nothing runs until the agent asks for it, and it stops after {server?.idle_minutes || 10} idle minutes.</div>
+      <label class="toggle">
+        <input type="checkbox" checked={st.on} disabled={busy} onChange={(e) => void apply({ ...st, on: (e.target as HTMLInputElement).checked })} />
+        Allow the agent to use a browser
+      </label>
+      {st.on && (
+        <>
+          <label class="toggle">
+            <input type="checkbox" checked={st.headless} disabled={busy} onChange={(e) => void apply({ ...st, headless: (e.target as HTMLInputElement).checked })} />
+            Headless (no window; works without a display)
+          </label>
+          <label class="toggle">
+            <input type="checkbox" checked={st.isolated} disabled={busy} onChange={(e) => void apply({ ...st, isolated: (e.target as HTMLInputElement).checked })} />
+            Isolated profile (a fresh in-memory profile: no cookies or logins carry over)
+          </label>
+          {server?.state === "ready" && <div class="row"><button disabled={busy} onClick={() => void api.mcpStop(PLAYWRIGHT).then(refreshMcp)}>Stop now</button></div>}
+        </>
+      )}
+      <div class="hint small">
+        Needs Node.js (<code>npx</code>). It uses the Edge or Chrome you have installed{seen ? ` (found: ${seen})` : ""}, so nothing is downloaded. No site limits are set: it can open localhost pages and any website. A tool that runs code inside the page always asks first.
+      </div>
+      {err && <div class="error small" role="alert">{err}</div>}
+    </div>
+  );
+}
 
 export function McpPanel() {
   const [text, setText] = useState("");
@@ -120,6 +194,7 @@ export function McpPanel() {
 }`;
   return (
     <div class="panel-body">
+      <BrowserCard onSaved={(c) => { if (!editing) setText(c); }} />
       <div class="row">
         <button onClick={() => setEditing(!editing)}>{editing ? "Close editor" : "Edit config"}</button>
         <button onClick={() => void api.mcpReload().then(refreshMcp)}>Reconnect</button>
@@ -140,9 +215,9 @@ export function McpPanel() {
         <div class="model" key={s.name}>
           <div class="row">
             <div class="model-title grow">{s.name}</div>
-            <span class={`pill ${s.state === "ready" ? "ready" : s.state === "error" ? "error" : "loading"}`}>{s.state}</span>
+            <span class={`pill ${s.state === "ready" ? "ready" : s.state === "error" ? "error" : s.state === "idle" || s.state === "disabled" ? "" : "loading"}`}>{s.state}</span>
           </div>
-          <div class="model-meta">{s.transport}{s.state === "ready" ? ` · ${s.tools.length} tools` : ""}</div>
+          <div class="model-meta">{s.transport}{s.lazy ? " · optional: starts when the agent asks" : ""}{s.tools.length ? ` · ${s.tools.length} tools` : ""}</div>
           {s.error && <div class="error small">{s.error}</div>}
           {s.tools.length > 0 && (
             <details>
