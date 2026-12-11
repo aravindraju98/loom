@@ -20,12 +20,6 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      - name: Type-check
-        run: npm run typecheck
-      - name: Frontend tests
-        run: npm test
-      - name: Frontend build
-        run: npx vite build
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -33,15 +27,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
-      - name: rustfmt
-        working-directory: src-tauri
-        run: cargo fmt --check
-      - name: clippy
-        working-directory: src-tauri
-        run: cargo clippy --all-targets -- -D warnings
-      - name: Rust tests
-        working-directory: src-tauri
-        run: cargo test
+
+      # the same gate as on a developer machine: tsc, vitest, cargo fmt, clippy -D warnings, cargo test
+      - name: npm run check
+        run: npm run check
+      # the bundle itself (check only type-checks it)
+      - name: Frontend build
+        run: npx vite build
 
   installer:
     needs: check

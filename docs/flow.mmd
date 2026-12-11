@@ -1,0 +1,57 @@
+flowchart TD
+  A["You press Enter<br/>send() in state.ts"] --> B["Build the user message<br/>attached files pasted in as text<br/>new checkpoint_id for this message<br/>chat saved to disk"]
+  B --> C["agent_run(RunArgs)<br/>history, workspace, system prompt,<br/>temperature, max_turns, auto_approve,<br/>use_tools, checkpoint_id, thinking on/off"]
+
+  C --> M["Mode: Plan, Ask or Auto<br/>Plan: only read-only tools are offered<br/>and the prompt asks for a plan<br/>Auto: approvals are skipped"]
+  M --> S1
+
+  subgraph S["Setup: once per message"]
+    direction TB
+    S1["Find the model<br/>local llama-server or PolyStrata at 127.0.0.1,<br/>or a remote API. No model loaded: error"]
+    S2["Pick a tier from the context size<br/>small 16k or less, medium, large over 64k or remote<br/>sets how much one tool may return"]
+    S3["Collect the tool list<br/>built-in tools if a workspace is open<br/>plus code_map plus MCP tools"]
+    S4["Build the system prompt ONCE<br/>base prompt + workspace rules +<br/>project instructions + code map<br/>never changes between turns"]
+    S1 --> S2 --> S3 --> S4
+  end
+
+  S4 --> L1
+
+  subgraph L["Turn loop: repeats up to max_turns"]
+    direction TB
+    L1["Make room if needed<br/>1. replace old tool outputs with short stubs<br/>2. still over 75 percent: the model summarizes<br/>the oldest messages into a briefing"]
+    L2["Send the request<br/>system prompt + history + tool list<br/>stream on, cache_prompt on<br/>retry with backoff on network errors"]
+    L3["Read the stream<br/>text and reasoning go to the chat live<br/>tool calls are collected"]
+    L4{"Did the model<br/>call tools?"}
+    L5["Small models sometimes write a call as text<br/>toolparse tries to recover it"]
+    L1 --> L2 --> L3 --> L4
+    L4 -->|"no calls"| L5
+  end
+
+  L5 -->|"none found"| Z["Done<br/>the answer stays in the chat"]
+  L4 -->|"yes"| T1
+  L5 -->|"found one"| T1
+
+  subgraph T["For each tool call, in order"]
+    direction TB
+    T1["Repair the JSON arguments<br/>map common argument names"]
+    T2{"Checks"}
+    T3["Rejected: unknown tool, bad arguments,<br/>same call repeated too often,<br/>an edit that cannot apply,<br/>a command on your deny list.<br/>The model is told why"]
+    T4{"Needs approval?"}
+    T5{"Allowed without asking?<br/>auto-approve, trusted tool for this workspace,<br/>allow-listed shell prefix, or always for this chat.<br/>Dangerous commands always ask"}
+    T6["Ask you<br/>file edits show a diff<br/>shell shows the command"]
+    T7["Run it<br/>tools.rs for built-in tools, mcp.rs for MCP<br/>file tools save a copy first for restore points"]
+    T8["Result goes back to the model as a tool message<br/>cut to the tier limit"]
+    T1 --> T2
+    T2 -->|"fails"| T3
+    T2 -->|"ok"| T4
+    T4 -->|"no"| T7
+    T4 -->|"yes"| T5
+    T5 -->|"yes"| T7
+    T5 -->|"no"| T6
+    T6 -->|"allow"| T7
+    T6 -->|"deny"| T3
+    T7 --> T8
+    T3 --> T8
+  end
+
+  T8 -->|"next turn"| L1

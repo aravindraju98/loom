@@ -1,0 +1,44 @@
+flowchart LR
+  subgraph UI["Window (Preact, src/)"]
+    COMP["Composer<br/>state.ts send()"]
+    CHAT["Chat view<br/>shows streamed text, tool cards,<br/>diff approvals, restore points"]
+    DLG["Load dialog / Settings / Download"]
+  end
+
+  subgraph BE["Backend (Rust, src-tauri/src/)"]
+    AGENT["agent.rs<br/>run_loop: the agent loop"]
+    CTX["context.rs<br/>prune and summarize<br/>to stay inside the context window"]
+    TOOLS["tools.rs<br/>read_file, edit_file, run_shell ..."]
+    MAP["codemap.rs<br/>functions and classes index"]
+    POL["policy.rs<br/>when to ask the user"]
+    CKPT["checkpoint.rs<br/>copies of files before each change"]
+    MCP["mcp.rs<br/>tools from MCP servers"]
+    ENG["engine.rs<br/>starts and stops the model server"]
+    TRACE["trace.rs and log.rs<br/>timings, logs"]
+  end
+
+  subgraph MODEL["Model server (separate process)"]
+    LLAMA["llama-server<br/>.gguf models"]
+    POLY["PolyStrata<br/>big MoE models"]
+    REMOTE["Any OpenAI-compatible API"]
+  end
+
+  DISK[("Workspace folder")]
+  SETTINGS[("settings.json<br/>chats, model_configs")]
+
+  COMP -->|"agent_run"| AGENT
+  AGENT -->|"events: text, tool_start,<br/>tool_result, permission, usage"| CHAT
+  DLG -->|"engine_load"| ENG
+  ENG -->|"starts"| LLAMA
+  ENG -->|"starts"| POLY
+  AGENT <-->|"HTTP /v1/chat/completions<br/>streaming"| MODEL
+  AGENT --> CTX
+  AGENT --> POL
+  AGENT --> TOOLS
+  AGENT --> MCP
+  TOOLS --> MAP
+  TOOLS --> CKPT
+  TOOLS <--> DISK
+  CKPT --> SETTINGS
+  AGENT --> TRACE
+  SETTINGS --> AGENT

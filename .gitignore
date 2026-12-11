@@ -4,3 +4,13 @@ src-tauri/target
 src-tauri/gen
 # assistant design-skill packs, not app code
 .claude/skills
+
+# benchmark output (measurements of one PC)
+scripts/results/
+scripts/*.csv
+
+# editor and script leftovers
+*.tmp
+
+# plans the agent saves while working in this folder
+.harness/plans/
