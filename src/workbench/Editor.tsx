@@ -1,22 +1,27 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { signal } from "@preact/signals";
 import { Compartment, EditorState } from "@codemirror/state";
+import type { Extension } from "@codemirror/state";
 import {
   EditorView, crosshairCursor, drawSelection, dropCursor, highlightActiveLine, highlightActiveLineGutter, highlightSpecialChars,
   keymap, lineNumbers, rectangularSelection,
 } from "@codemirror/view";
-import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
-import { highlightSelectionMatches, search, searchKeymap } from "@codemirror/search";
+import {
+  copyLineDown, copyLineUp, defaultKeymap, history, historyKeymap, indentSelection, indentWithTab, moveLineDown, moveLineUp, redo, selectAll, selectLine, selectParentSyntax,
+  simplifySelection, toggleComment, undo,
+} from "@codemirror/commands";
+import { gotoLine, highlightSelectionMatches, openSearchPanel, search, searchKeymap, selectNextOccurrence, selectSelectionMatches } from "@codemirror/search";
 import { bracketMatching, foldGutter, foldKeymap, indentOnInput, syntaxHighlighting } from "@codemirror/language";
-import { closeBrackets, closeBracketsKeymap } from "@codemirror/autocomplete";
+import { autocompletion, closeBrackets, closeBracketsKeymap, completionKeymap } from "@codemirror/autocomplete";
 import { getChunks, unifiedMergeView } from "@codemirror/merge";
 import { Icon } from "../icons";
-import { approvePlanDoc, attachments, busy, pendingPlan, planSaveHook, toast } from "../state";
+import { approvePlanDoc, attachments, busy, pendingPlan, planSaveHook, settingsOpen, toast } from "../state";
 import { FileIcon, fileKind } from "./fileIcons";
 import {
-  active, closeFile, dirty, files, keepAgentChange, reloadFile, revertAgentChange, saveFile, setDirty, tabs,
+  active, closeFile, dirty, files, keepAgentChange, openFile, reloadFile, revertAgentChange, saveFile, setDirty, tabs,
 } from "./state";
 import { baseName, tabLabels } from "./tabs";
+import { changeAllOccurrences, findReferences, formatDocument, goToDefinition, renameSymbol } from "./editorActions";
 import { pinTab } from "./tabs";
 import { highlight, language, theme } from "./cm";
 import { NotebookView } from "./Notebook";
@@ -33,6 +38,74 @@ let liveView: { path: string; view: EditorView } | null = null;
 /** a language slot per file, so a state made by the Markdown view can be shown by the code view later */
 const langs = new Map<string, Compartment>();
 const langOf = (path: string) => langs.get(path) ?? (langs.set(path, new Compartment()), langs.get(path)!);
+
+/* ---------- the menu bar's hands on the open editor ---------- */
+
+/** Is a code editor showing a file now? (the Markdown and notebook views have their own) */
+export const hasEditor = () => liveView !== null;
+
+/** Run an editor command on the open editor, giving it the keyboard first. False when there is no editor. */
+export function editorDo(cmd: (v: EditorView) => boolean): boolean {
+  const v = liveView?.view;
+  if (!v) return false;
+  v.focus();
+  return cmd(v);
+}
+
+/** Is this view the main file editor (not a notebook cell or another editor)? */
+export const isMainEditor = (v: EditorView) => liveView?.view === v;
+
+/**
+ * Open a file at a line and select `word` there when it is on that line (a definition, a use). Waits for the editor
+ * to show the file, which it does after it has loaded.
+ */
+export async function revealAt(path: string, line: number, word?: string): Promise<void> {
+  settingsOpen.value = false;
+  if (liveView?.path !== path) await openFile(path, true);
+  for (let i = 0; i < 80 && liveView?.path !== path; i++) await new Promise((r) => setTimeout(r, 25));
+  const v = liveView?.path === path ? liveView.view : null;
+  if (!v) return;
+  const ln = v.state.doc.line(Math.min(Math.max(1, line), v.state.doc.lines));
+  const col = word ? ln.text.indexOf(word) : -1;
+  const from = col >= 0 ? ln.from + col : ln.from;
+  v.dispatch({ selection: { anchor: from, head: col >= 0 ? from + (word?.length ?? 0) : from }, effects: EditorView.scrollIntoView(from, { y: "center" }) });
+  v.focus();
+}
+
+/** The text selected in the open editor ("" when there is none). */
+export function selectedText(): string {
+  const v = liveView?.view;
+  if (!v) return "";
+  return v.state.selection.ranges.map((r) => v.state.sliceDoc(r.from, r.to)).filter(Boolean).join("\n");
+}
+
+/** What the Edit, Selection and Go menus run: the same commands the keys run. */
+export const editorCommands = {
+  undo, redo, selectAll, selectLine, expandSelection: selectParentSyntax, shrinkSelection: simplifySelection, nextOccurrence: selectNextOccurrence,
+  allOccurrences: selectSelectionMatches, copyLineUp, copyLineDown, moveLineUp, moveLineDown, toggleComment, indentSelection, find: openSearchPanel, gotoLine,
+};
+
+/** Copy, cut and paste through the system clipboard. Paste puts the text at the cursor(s). */
+export async function clipboardDo(what: "copy" | "cut" | "paste"): Promise<void> {
+  const v = liveView?.view;
+  if (!v) return;
+  v.focus();
+  if (what === "paste") {
+    const t = await navigator.clipboard.readText();
+    if (t) v.dispatch(v.state.replaceSelection(t), { scrollIntoView: true, userEvent: "input.paste" });
+    return;
+  }
+  const t = selectedText();
+  if (!t) return;
+  await navigator.clipboard.writeText(t);
+  if (what === "cut" && !v.state.readOnly) v.dispatch(v.state.replaceSelection(""), { userEvent: "delete.cut" });
+}
+
+/** Save the file shown, as Ctrl+S does. */
+export function saveActiveFile() {
+  const p = active.value;
+  if (p) saveCurrent(p);
+}
 
 /** The buffer's text (with unsaved edits), or undefined when the file was never shown. */
 export function currentText(path: string): string | undefined {
@@ -112,6 +185,7 @@ function makeState(path: string, text: string, readonly: boolean, agentBase: str
       syntaxHighlighting(highlight),
       bracketMatching(),
       closeBrackets(),
+      autocompletion(),
       rectangularSelection(),
       crosshairCursor(),
       highlightActiveLine(),
@@ -119,7 +193,12 @@ function makeState(path: string, text: string, readonly: boolean, agentBase: str
       search({ top: true }),
       keymap.of([
         { key: "Mod-s", preventDefault: true, run: () => (onSave(), true) },
-        ...closeBracketsKeymap, ...defaultKeymap, ...searchKeymap, ...historyKeymap, ...foldKeymap, indentWithTab,
+        { key: "F12", preventDefault: true, run: (v) => (void goToDefinition(v, path, revealAt), true) },
+        { key: "Shift-Alt-F12", preventDefault: true, run: (v) => (void findReferences(v, path, revealAt), true) },
+        { key: "F2", preventDefault: true, run: (v) => (void renameSymbol(v, path), true) },
+        { key: "Mod-F2", preventDefault: true, run: (v) => (changeAllOccurrences(v), true) },
+        { key: "Shift-Alt-f", preventDefault: true, run: (v) => (formatDocument(v, path), true) },
+        ...closeBracketsKeymap, ...completionKeymap, ...defaultKeymap, ...searchKeymap, ...historyKeymap, ...foldKeymap, indentWithTab,
       ]),
       lang.of([]),
       theme,
@@ -166,8 +245,14 @@ function CodeView({ path }: { path: string }) {
     liveView = { path, view: view.current };
     const kind = fileKind(baseName(path));
     let alive = true;
-    void language(kind.lang).then((ext) => {
+    // a language that fails to load (a dev server restarting its dependency scan, a slow disk) is tried once more
+    const apply = (ext: Extension) => {
       if (alive && view.current) view.current.dispatch({ effects: lang.current.reconfigure(ext) });
+    };
+    language(kind.lang).then(apply, () => {
+      setTimeout(() => {
+        language(kind.lang).then(apply, (e) => console.warn(`no syntax colours for ${baseName(path)}:`, e));
+      }, 600);
     });
     return () => {
       alive = false;

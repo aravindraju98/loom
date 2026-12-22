@@ -248,6 +248,16 @@ pub fn mark_delivered(id: &str) {
     }
 }
 
+/// Every task of every chat with the chat it belongs to (the Agent runs view).
+pub fn all_info() -> Vec<(String, TaskInfo)> {
+    TASKS.lk().iter().map(|t| (t.chat.clone(), t.info())).collect()
+}
+
+/// The end of a task's output so far, without the status text `task_output` adds for the model.
+pub fn raw_tail(id: &str, max: usize) -> Option<String> {
+    find(id).map(|t| t.tail(max))
+}
+
 /// The tasks of a chat, oldest first.
 #[tauri::command]
 pub fn bg_list(chat_id: String) -> Vec<TaskInfo> {

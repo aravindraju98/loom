@@ -3,7 +3,8 @@ import { api, onAgentEvent, onBgTask, onEvent, onHfProgress, onLogBatch } from "
 import type { BgTask, HfProgress, LoadConfig, Chat, ChatSummary, EngineStatus, FileChange, LogEntry, McpServer, ModelEntry, Msg, PermPreview, PermScope, RunMode, Settings, ShellPreview, AgentEvent, Usage } from "./api";
 import { polyRamWarning } from "./memfit";
 import { isImageFile, MAX_FILE_BYTES, MAX_IMAGES, readImageFile } from "./images";
-import { wantsPlan } from "./planIntent";
+import { approvesPlan, asksForChanges, wantsPlan } from "./planIntent";
+import { confirmDialog } from "./ui/Confirm";
 import { loadThinking, saveThinking, type Thinking, thinkingExtra } from "./reasoningEffort";
 import { customVars, zoomOf } from "./themeCustom";
 import { ensureLens } from "./liquidLens";
@@ -173,12 +174,19 @@ let runMode: AgentMode = "agent";
 
 export interface PendingPlan { callId: string; title: string; path: string; rel: string }
 
-/** The plan waiting for approval: the latest submitted plan, until the user has answered or approved it. */
+/**
+ * The plan waiting for approval: the latest submitted plan, until it is approved. In Plan mode it stays while you talk
+ * about it (questions, edits to the document), so Build remains; elsewhere any message from you moves on from it.
+ */
 export const pendingPlan = computed<PendingPlan | null>(() => {
   const ms = chat.value.messages;
+  const planning = agentMode.value === "plan";
   for (let i = ms.length - 1; i >= 0; i--) {
     const m = ms[i];
-    if (m.role === "user") return null;
+    if (m.role === "user") {
+      if (!planning || m.ui?.approval) return null;
+      continue;
+    }
     const d = m.role === "tool" ? m.ui?.plan_doc : undefined;
     if (d) return d.state ? null : { callId: m.tool_call_id ?? "", title: d.title, path: d.path, rel: d.rel };
   }
@@ -200,28 +208,33 @@ export const currentPlan = computed(() => {
 
 /** prompt tokens of the latest turn vs the context window, for the meter */
 export const contextUse = computed(() => {
-  const ctx = lastUsage.value?.ctx || (engine.value.engine !== "openai" ? settings.value?.ctx : 0) || 0;
   let used = lastUsage.value?.prompt_tokens ?? 0;
+  let ctx = lastUsage.value?.ctx || 0;
   if (!used) {
     const ms = chat.value.messages;
     for (let i = ms.length - 1; i >= 0; i--) {
-      if (ms[i].ui?.prompt_tokens) {
-        used = (ms[i].ui!.prompt_tokens ?? 0) + (ms[i].ui!.tokens ?? 0);
+      const u = ms[i].ui;
+      if (u?.prompt_tokens) {
+        used = u.prompt_tokens + (u.tokens ?? 0);
+        ctx = u.ctx || 0; // the window that turn ran in (saved with it)
         break;
       }
     }
   }
+  // not said by the turn: the window of the model loaded now. With no model loaded the size is unknown, and the meter
+  // shows nothing rather than compare with a setting the chat may not have run with (a per-model context, PolyStrata)
+  if (!ctx && engine.value.state === "ready") ctx = engine.value.ctx || (engine.value.engine !== "openai" ? settings.value?.ctx || 0 : 0);
   return ctx > 0 && used > 0 ? { used, ctx, pct: Math.min(100, Math.round((used / ctx) * 100)) } : null;
 });
 
-export async function renameChat(id: string, title: string) {
+export async function renameChat(id: string, title: string, folder?: string) {
   const t = title.trim() || "Untitled";
   try {
     if (chat.value.id === id) {
       chat.value = { ...chat.value, title: t };
       await persist();
     } else {
-      await api.chatRename(id, t);
+      await api.chatRename(id, t, folder);
       await refreshChats();
     }
   } catch (e) {
@@ -348,9 +361,27 @@ export async function refreshEngine() {
   engine.value = await api.engineStatus();
 }
 
+/** Show the chats of every folder in the chat list, not only the open folder's. */
+export const showAllChats = signal(false);
+
 export async function refreshChats() {
-  chats.value = await api.chatList();
+  chats.value = await api.chatList(showAllChats.value);
 }
+
+/** Same folder, whatever the case and trailing separator (Windows paths). */
+export function sameFolder(a: string, b: string): boolean {
+  const n = (s: string) => s.trim().replace(/[\\/]+$/, "").replace(/\//g, "\\").toLowerCase();
+  return n(a) === n(b);
+}
+
+/**
+ * The folder the open chat belongs to, when it is not the open folder: the agent would work on the wrong files, so the
+ * chat can be read here but not continued. Null for a chat of this folder, or of none yet.
+ */
+export const chatElsewhere = computed(() => {
+  const w = chat.value.workspace ?? "";
+  return w && !sameFolder(w, settings.value?.workspace ?? "") ? w : null;
+});
 
 export async function refreshMcp() {
   mcp.value = await api.mcpStatus();
@@ -385,10 +416,10 @@ export async function unloadModel() {
   await refreshEngine();
 }
 
-export async function openChat(id: string) {
+export async function openChat(id: string, folder?: string) {
   if (busy.value) return;
   try {
-    chat.value = await api.chatLoad(id);
+    chat.value = await api.chatLoad(id, folder);
     runError.value = "";
     void refreshTouched();
   } catch (e) {
@@ -515,9 +546,9 @@ export function startNewChat() {
   touched.value = {};
 }
 
-export async function removeChat(id: string) {
+export async function removeChat(id: string, folder?: string) {
   try {
-    await api.chatDelete(id);
+    await api.chatDelete(id, folder);
   } catch (e) {
     toast(errText(e), "error");
     return;
@@ -527,8 +558,13 @@ export async function removeChat(id: string) {
 }
 
 async function persist() {
-  const c = chat.value;
+  let c = chat.value;
   if (c.messages.length === 0) return;
+  // a chat belongs to the folder it was started in: its store, and the only place it can be continued
+  if (!c.workspace && settings.value?.workspace) {
+    c = { ...c, workspace: settings.value.workspace.replace(/[\\/]+$/, "") };
+    chat.value = c;
+  }
   try {
     await api.chatSave(c.id, c);
     await refreshChats();
@@ -546,6 +582,10 @@ export async function send(text: string, ui?: Msg["ui"]) {
   const s = settings.value;
   const imgs = imageAttachments.value;
   if (!s || busy.value || (!text.trim() && !imgs.length)) return;
+  if (chatElsewhere.value) {
+    toast(`This chat belongs to ${chatElsewhere.value}: open that folder to continue it.`, "info");
+    return;
+  }
   if (imgs.length && engine.value.vision === false) {
     toast(NO_VISION, "error");
     return;
@@ -565,6 +605,12 @@ export async function send(text: string, ui?: Msg["ui"]) {
     }
     if (parts.length) body = parts.join("\n\n") + "\n\n" + body;
   }
+  // a plan is waiting: "build it" is the Build button; anything else is about the plan (see startRun)
+  const waiting = pendingPlan.value;
+  if (waiting && !ui?.approval && !ui?.nudge && !atts.length && !imgs.length && approvesPlan(text)) {
+    await approvePlanDoc();
+    return;
+  }
   const first = chat.value.messages.length === 0;
   const checkpoint_id = uid();
   paused.value = null;
@@ -573,11 +619,30 @@ export async function send(text: string, ui?: Msg["ui"]) {
   attachments.value = [];
   imageAttachments.value = [];
   await persist();
-  await startRun(text, checkpoint_id);
+  await startRun(text, checkpoint_id, true, !!waiting && !ui?.approval && !ui?.nudge);
 }
 
-/** Start a run on the chat as it is (its last message is the one to answer). */
-async function startRun(text: string, checkpoint_id: string, detectPlan = true) {
+/**
+ * Ask mode cannot change files. When the message asks for a change (or to build the plan), ask the user to switch.
+ * Returns false when the message should stay unsent (the user kept Ask mode); the caller keeps the text in the box.
+ */
+export async function guardAskMode(text: string): Promise<boolean> {
+  if (agentMode.value !== "ask" || !asksForChanges(text)) return true;
+  const ok = await confirmDialog({
+    title: "Switch to Agent mode?",
+    body: "Ask mode only reads and explains; it can't change files or run commands. Switch to Agent mode to make this change?",
+    confirm: "Switch to Agent",
+  });
+  if (ok) setAgentMode("agent");
+  return ok;
+}
+
+/**
+ * Start a run on the chat as it is (its last message is the one to answer).
+ * A plan request, or any message sent while a plan waits for approval (`revise`), runs in Plan mode; the
+ * mode switch shows it. Build (approvePlanDoc) is what returns to Agent mode with auto-run.
+ */
+async function startRun(text: string, checkpoint_id: string, detectPlan = true, revise = false) {
   const s = settings.value;
   if (!s) return;
   const id = uid();
@@ -587,8 +652,9 @@ async function startRun(text: string, checkpoint_id: string, detectPlan = true) 
   pending.value = null;
   asking.value = null;
   planReady.value = null;
-  // asking for a plan makes a plan, whichever mode is selected; the selected mode applies once it is approved
-  runMode = detectPlan && agentMode.value === "agent" && wantsPlan(text) ? "plan" : agentMode.value;
+  // asking for a plan makes a plan, whichever mode is selected (Ask included); Build leaves Plan mode
+  if (revise || (detectPlan && wantsPlan(text))) setAgentMode("plan");
+  runMode = agentMode.value;
   runStatus.value = runMode === "plan" ? "Planning…" : "Reading prompt…";
   const commands = autoRun.value;
   try {
@@ -853,6 +919,7 @@ export function onAgent(e: AgentEvent) {
           prompt_tokens: u.prompt_tokens ?? undefined,
           cache_n: u.cache_n ?? undefined,
           prompt_ms: u.prompt_ms ?? undefined,
+          ctx: u.ctx || undefined,
         };
         usageForTurn = null;
       }

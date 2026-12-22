@@ -151,10 +151,11 @@ static WATCHER: Mutex<Option<(PathBuf, notify::RecommendedWatcher)>> = Mutex::ne
 
 /// Noise the UI never needs to hear about.
 fn ignored_change(p: &Path) -> bool {
-    p.components().any(|c| {
-        let s = c.as_os_str().to_string_lossy();
-        matches!(s.as_ref(), ".git" | "node_modules" | "target" | "__pycache__" | ".venv")
-    }) || p.file_name().map(|n| n.to_string_lossy().ends_with(".tmp")).unwrap_or(false)
+    let names: Vec<String> = p.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+    names.iter().any(|s| matches!(s.as_str(), ".git" | "node_modules" | "target" | "__pycache__" | ".venv"))
+        // the engine's saved prompt cache: large files written while a model runs
+        || names.windows(2).any(|w| w[0] == ".harness" && (w[1] == "kvcache" || w[1] == "chats"))
+        || p.file_name().map(|n| n.to_string_lossy().ends_with(".tmp")).unwrap_or(false)
 }
 
 /// Watch the workspace and emit `fs-changed` (paths, batched every ~300 ms) on any change.

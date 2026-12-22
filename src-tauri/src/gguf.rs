@@ -70,8 +70,8 @@ impl KvShape {
     }
 }
 
-// the UI computes this too (LoadDialog.tsx kvBytes); kept here to check the header fields against real files
-#[cfg(test)]
+// the UI computes this too (memfit.ts kvBytes); the prompt cache on disk (kvdisk.rs) uses it to weigh reading a saved
+// cache against reading the prompt again
 impl KvShape {
     /// Bytes of KV cache per token of context at `bytes_k` / `bytes_v` per element (f16 = 2, q8_0 ≈ 1.06).
     pub fn bytes_per_token(&self, bytes_k: f64, bytes_v: f64) -> f64 {

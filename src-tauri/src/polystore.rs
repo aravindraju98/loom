@@ -47,6 +47,17 @@ pub fn install_args(given: &Value) -> Value {
     Value::Object(out)
 }
 
+/// `install_args`, with the data folder from Settings filled in when the call names none: where model files go is
+/// one setting for every install, not a choice made per model.
+fn install_args_with_settings(given: &Value) -> Value {
+    let mut a = install_args(given);
+    let data = store::load_settings().polystrata_data_dir;
+    if a.get("data_dir").is_none() && !data.trim().is_empty() {
+        a["data_dir"] = json!(data.trim());
+    }
+    a
+}
+
 /// `dir` must be one of the PolyStrata folders in the settings.
 fn checked_root(dir: &str) -> Result<PathBuf, String> {
     let s = store::load_settings();
@@ -61,6 +72,9 @@ impl PolyStore {
         let mut g = self.sessions.lock().await;
         if let Some(s) = g.get(root) {
             return Ok(s.clone());
+        }
+        if !root.is_dir() {
+            return Err(format!("{} no longer exists: install PolyStrata in Settings → Runtimes, or fix the folder in Settings", root.display()));
         }
         let term = terminal_dir(root).ok_or("this PolyStrata version has no model store (tools/strata_mcp.py); update it in Settings → Runtimes")?;
         let py = python_for(&term);
@@ -103,7 +117,7 @@ pub async fn poly_catalog(ps: State<'_, PolyStore>, dir: String, fresh: Option<b
 #[tauri::command]
 pub async fn poly_install_plan(ps: State<'_, PolyStore>, dir: String, args: Value) -> Result<Value, String> {
     let root = checked_root(&dir)?;
-    let a = install_args(&args);
+    let a = install_args_with_settings(&args);
     if a.get("family").is_none() || a.get("model").is_none() {
         return Err("pick a model and size".into());
     }
@@ -119,7 +133,7 @@ pub async fn poly_install_start(ps: State<'_, PolyStore>, eng: State<'_, engine:
     if st.engine == "polystrata" && models::profile_root(&st.model_id).is_none_or(|r| runtimes::same_path(&r.to_string_lossy(), &root)) {
         return Err("unload the PolyStrata model first: setup may update the engine it is running on".into());
     }
-    let mut a = install_args(&args);
+    let mut a = install_args_with_settings(&args);
     if a.get("family").is_none() || a.get("model").is_none() {
         return Err("pick a model and size".into());
     }

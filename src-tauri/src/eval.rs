@@ -20,6 +20,10 @@ pub struct Scenario {
     pub prompt: &'static str,
     files: fn() -> Vec<(&'static str, String)>,
     check: Check,
+    /// programs the scenario runs (python, node): it is skipped on a PC without them
+    pub needs: &'static [&'static str],
+    /// the agent's turn limit: tasks that need a test run and a second try get more
+    pub turns: u32,
 }
 
 fn read(ws: &Path, p: &str) -> Result<String, String> {
@@ -175,11 +179,245 @@ fn js_files(ws: &Path) -> Vec<(String, String)> {
     out
 }
 
+// ---------------------------------------------------------------------------------------------
+// Running code: the harder scenarios are checked by what the code does, not by how it reads.
+
+/// The Python on this PC (`python`, else `python3`), when there is one that runs.
+fn python() -> Option<&'static str> {
+    static P: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    *P.get_or_init(|| ["python", "python3"].into_iter().find(|p| runs(p)))
+}
+
+fn runs(prog: &str) -> bool {
+    let mut c = std::process::Command::new(prog);
+    c.arg("--version").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    no_window(&mut c);
+    c.status().map(|s| s.success()).unwrap_or(false)
+}
+
+/// Is a program a scenario needs on this PC?
+pub fn available(need: &str) -> bool {
+    match need {
+        "python" => python().is_some(),
+        "node" => {
+            static N: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *N.get_or_init(|| runs("node"))
+        }
+        _ => false,
+    }
+}
+
+fn no_window(c: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000);
+    }
+    #[cfg(not(windows))]
+    let _ = c;
+}
+
+/// Run a program in `dir` for at most `secs`; Ok(output) when it exits 0, else Err with the end of its output.
+fn run_in(dir: &Path, prog: &str, args: &[&str], secs: u64) -> Result<String, String> {
+    let mut c = std::process::Command::new(prog);
+    c.args(args)
+        .current_dir(dir)
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .env("PYTHONUTF8", "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    no_window(&mut c);
+    let child = c.spawn().map_err(|e| format!("could not run {prog}: {e}"))?;
+    let pid = child.id();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    let out = match rx.recv_timeout(std::time::Duration::from_secs(secs)) {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) => return Err(format!("{prog} failed: {e}")),
+        Err(_) => {
+            crate::platform::kill_tree(pid);
+            return Err(format!("{prog} {} did not finish in {secs}s", args.join(" ")));
+        }
+    };
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)).replace("\r\n", "\n");
+    if out.status.success() {
+        Ok(text)
+    } else {
+        let t = text.trim();
+        let tail: String = t.chars().rev().take(500).collect::<Vec<_>>().into_iter().rev().collect();
+        Err(tail)
+    }
+}
+
+/// Run Python code with the workspace as the working folder (so its packages import).
+fn py(ws: &Path, code: &str) -> Result<String, String> {
+    run_in(ws, python().ok_or("python is not installed")?, &["-c", code], 60)
+}
+
+/// A `file:` URL for a path, for a Node `import` of a workspace module.
+fn file_url(p: &Path) -> String {
+    let s = p.to_string_lossy().replace('\\', "/");
+    let s = if s.starts_with('/') { s } else { format!("/{s}") };
+    let mut out = String::from("file://");
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b':' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Run a Node check script (an ES module) that imports the workspace's modules by their `file:` URLs, from a
+/// folder of its own, so the agent never sees it and cannot shape the code to it.
+fn node_check(ws: &Path, script: &str) -> Result<String, String> {
+    let dir = std::env::temp_dir().join(format!("harness_evalcheck_{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let body = script.replace("WS/", &format!("{}/", file_url(ws)));
+    std::fs::write(dir.join("check.mjs"), body).map_err(|e| e.to_string())?;
+    let r = run_in(&dir, "node", &["check.mjs"], 60);
+    let _ = std::fs::remove_dir_all(&dir);
+    r
+}
+
+/// The Python package of the "make the tests pass" task: two bugs, each failing its own test.
+const STOCK_PY: &str = r#"def parse_qty(s):
+    """'12' -> 12, ' 7 ' -> 7, '' or None -> 0. A negative quantity is an error."""
+    if not s:
+        return 0
+    n = int(s)
+    if n < 0:
+        raise ValueError("negative quantity")
+    return n
+
+
+def restock(levels, deliveries):
+    """Add each (item, qty) delivery to the item's stock level; an item not stocked yet starts at 0.
+    Returns a new dict and leaves `levels` unchanged."""
+    out = dict(levels)
+    for item, qty in deliveries:
+        out[item] = qty
+    return out
+
+
+def low_stock(levels, threshold):
+    """Names of the items whose level is below `threshold`, sorted."""
+    return sorted(k for k, v in levels.items() if v <= threshold)
+"#;
+
+const STOCK_TESTS: &str = r#"import unittest
+
+from inventory.stock import low_stock, parse_qty, restock
+
+
+class StockTest(unittest.TestCase):
+    def test_parse_qty(self):
+        self.assertEqual(parse_qty("12"), 12)
+        self.assertEqual(parse_qty(" 7 "), 7)
+        self.assertEqual(parse_qty(""), 0)
+        with self.assertRaises(ValueError):
+            parse_qty("-1")
+
+    def test_restock_adds_deliveries(self):
+        self.assertEqual(restock({"apple": 3}, [("apple", 2), ("pear", 5), ("apple", 1)]), {"apple": 6, "pear": 5})
+
+    def test_restock_leaves_input_alone(self):
+        levels = {"apple": 3}
+        restock(levels, [("apple", 2)])
+        self.assertEqual(levels, {"apple": 3})
+
+    def test_low_stock(self):
+        self.assertEqual(low_stock({"a": 1, "b": 5, "c": 2}, 2), ["a"])
+
+
+if __name__ == "__main__":
+    unittest.main()
+"#;
+
+fn stock() -> Vec<(&'static str, String)> {
+    vec![
+        ("inventory/__init__.py", String::new()),
+        ("inventory/stock.py", STOCK_PY.into()),
+        ("tests/__init__.py", String::new()),
+        ("tests/test_stock.py", STOCK_TESTS.into()),
+    ]
+}
+
+/// A small Node app whose paging is wrong in two places; the symptom shows in the page text.
+fn pager() -> Vec<(&'static str, String)> {
+    vec![
+        ("package.json", "{\n  \"name\": \"pager\",\n  \"type\": \"module\",\n  \"private\": true\n}\n".into()),
+        (
+            "src/pager.js",
+            "/** The items on one page. Pages are numbered from 1; the last page may be shorter. */\nexport function pageItems(items, page, size) {\n  const start = page * size;\n  return items.slice(start, start + size);\n}\n\n/** How many pages `count` items fill at `size` per page (no items: no pages). */\nexport function pageCount(count, size) {\n  return Math.floor(count / size);\n}\n".into(),
+        ),
+        (
+            "src/render.js",
+            "import { pageCount, pageItems } from \"./pager.js\";\n\nexport function renderPage(items, page, size) {\n  const total = pageCount(items.length, size);\n  if (page < 1 || page > total) return `page ${page} of ${total}: nothing here`;\n  return `page ${page} of ${total}: ${pageItems(items, page, size).join(\", \")}`;\n}\n".into(),
+        ),
+        ("main.js", "import { renderPage } from \"./src/render.js\";\n\nconst items = Array.from({ length: 10 }, (_, i) => i + 1);\nconsole.log(renderPage(items, 3, 4));\n".into()),
+    ]
+}
+
+const TEXT_PY: &str = r#"def word_count(s):
+    """Number of words separated by whitespace."""
+    return len(s.split())
+
+
+def title_case(s):
+    """Each word with its first letter in upper case."""
+    return " ".join(w[:1].upper() + w[1:] for w in s.split())
+"#;
+
+const TEXT_TESTS: &str = r#"import unittest
+
+from text import title_case, word_count
+
+
+class TextTest(unittest.TestCase):
+    def test_word_count(self):
+        self.assertEqual(word_count("a  b c"), 3)
+        self.assertEqual(word_count(""), 0)
+
+    def test_title_case(self):
+        self.assertEqual(title_case("hello big world"), "Hello Big World")
+"#;
+
+fn text_project() -> Vec<(&'static str, String)> {
+    vec![("text.py", TEXT_PY.into()), ("tests/__init__.py", String::new()), ("tests/test_text.py", TEXT_TESTS.into())]
+}
+
+/// A Node app whose user constructor takes positional arguments, called from four modules.
+fn users_project() -> Vec<(&'static str, String)> {
+    vec![
+        ("package.json", "{\n  \"name\": \"users\",\n  \"type\": \"module\",\n  \"private\": true\n}\n".into()),
+        (
+            "src/users.js",
+            "let nextId = 1;\n\n/** A new user record. */\nexport function createUser(name, email, admin) {\n  return { id: nextId++, name, email: email.toLowerCase(), admin: admin === true };\n}\n".into(),
+        ),
+        ("src/signup.js", "import { createUser } from \"./users.js\";\n\nexport function signup(name, email) {\n  return createUser(name, email, false);\n}\n".into()),
+        ("src/admin.js", "import { createUser } from \"./users.js\";\n\nexport function makeAdmin(name, email) {\n  return createUser(name, email, true);\n}\n".into()),
+        (
+            "src/seed.js",
+            "import { createUser } from \"./users.js\";\n\nexport function seed() {\n  return [createUser(\"Ada\", \"ADA@x.io\", true), createUser(\"Linus\", \"linus@x.io\")];\n}\n".into(),
+        ),
+        (
+            "src/import.js",
+            "import { createUser } from \"./users.js\";\n\n/** \"name, email, role\" -> a user; role \"admin\" makes an admin. */\nexport function fromCsv(line) {\n  const [name, email, role] = line.split(\",\");\n  return createUser(name.trim(), email.trim(), role.trim() === \"admin\");\n}\n".into(),
+        ),
+    ]
+}
+
 pub fn scenarios() -> Vec<Scenario> {
     vec![
         Scenario {
             id: "fix_bug",
             name: "Fix a one-line bug",
+            needs: &[],
+            turns: 15,
             prompt: "There is a bug in add() in calc.py: it subtracts instead of adding. Fix it without changing anything else.",
             files: || {
                 vec![("calc.py", "def add(a, b):\n    \"\"\"Return the sum of a and b.\"\"\"\n    return a - b\n\n\ndef mul(a, b):\n    return a * b\n".into())]
@@ -198,6 +436,8 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "rename",
             name: "Rename across two files",
+            needs: &[],
+            turns: 15,
             prompt: "Rename the function getUserName to fetchUserName everywhere in the src folder: the definition and every use.",
             files: || {
                 vec![
@@ -229,6 +469,8 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "insert_large",
             name: "Add a function to a 300-line file",
+            needs: &[],
+            turns: 15,
             prompt:
                 "In utils.js, add a new exported function clamp(x, lo, hi) that returns x limited to the range lo..hi. Don't change anything else in the file.",
             files: || vec![("utils.js", big_js())],
@@ -254,6 +496,8 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "json_multi",
             name: "Change two settings in JSON",
+            needs: &[],
+            turns: 15,
             prompt: "In settings.json set port to 8080 and debug to false. Leave the other settings as they are.",
             files: || {
                 vec![(
@@ -275,6 +519,8 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "find_value",
             name: "Find a value in a large file",
+            needs: &[],
+            turns: 15,
             prompt: "What is the value of MAX_RETRIES in config.ts? Answer with just the number.",
             files: || vec![("config.ts", big_config())],
             check: |_, answer| {
@@ -289,6 +535,8 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "create_file",
             name: "Create a new file",
+            needs: &[],
+            turns: 15,
             prompt: "Create the file notes/todo.md whose entire content is this one line: - [ ] ship it",
             files: Vec::new,
             check: |ws, _| {
@@ -303,6 +551,8 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "cross_file_bug",
             name: "Trace a bug across a 23-file package",
+            needs: &[],
+            turns: 15,
             prompt: "In the shop package, checkout.total(200, 10) returns 20.0 but it should return 180.0 (200 with a 10% discount). Find the bug and fix it where it actually is. Don't change checkout.py.",
             files: shop,
             check: |ws, _| {
@@ -333,6 +583,8 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "find_definition",
             name: "Find a definition among 20 files",
+            needs: &[],
+            turns: 15,
             prompt: "What tax rate does computeTax use, as a percentage? Answer with just the number.",
             files: ledger,
             check: |_, answer| {
@@ -346,6 +598,8 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "rename_symbol_multi",
             name: "Rename a function used in 4 files",
+            needs: &[],
+            turns: 15,
             prompt: "Rename the function loadConfig to readConfig everywhere: its definition and every import and call. Do not rename loadConfigFile or anything else.",
             files: config_project,
             check: |ws, _| {
@@ -367,6 +621,79 @@ pub fn scenarios() -> Vec<Scenario> {
                         return Err(format!("{p} doesn't import and call readConfig"));
                     }
                 }
+                Ok(())
+            },
+        },
+        Scenario {
+            id: "fix_failing_tests",
+            name: "Make a failing test suite pass (two bugs)",
+            prompt: "The tests in this project fail. Run them with `python -m unittest`, find what is wrong in the code, and fix it so that every test passes. Do not change the tests.",
+            needs: &["python"],
+            turns: 25,
+            files: stock,
+            check: |ws, _| {
+                if read(ws, "tests/test_stock.py")? != STOCK_TESTS {
+                    return Err("tests/test_stock.py was changed".into());
+                }
+                run_in(ws, python().ok_or("python is not installed")?, &["-m", "unittest"], 60).map_err(|e| format!("the tests still fail: {e}"))?;
+                // cases the agent never saw, so the fix must be the real one
+                py(ws, "from inventory.stock import low_stock, restock\nassert restock({}, [('x', 2), ('x', 3)]) == {'x': 5}\nassert restock({'y': 1}, []) == {'y': 1}\nassert low_stock({'a': 2, 'b': 1, 'c': 0}, 2) == ['b', 'c']\nassert low_stock({'a': 5}, 5) == []\n")
+                    .map_err(|e| format!("a hidden test failed: {e}"))?;
+                Ok(())
+            },
+        },
+        Scenario {
+            id: "runtime_bug",
+            name: "Fix a bug seen only when the code runs",
+            prompt: "Running `node main.js` prints \"page 3 of 2: nothing here\", but there are 10 items with 4 per page, so it should print \"page 3 of 3: 9, 10\". Find and fix the cause so that paging is right for every page.",
+            needs: &["node"],
+            turns: 25,
+            files: pager,
+            check: |ws, _| {
+                let out = run_in(ws, "node", &["main.js"], 30)?;
+                if out.trim() != "page 3 of 3: 9, 10" {
+                    return Err(format!("node main.js printed: {}", out.trim().chars().take(100).collect::<String>()));
+                }
+                node_check(
+                    ws,
+                    "import { renderPage } from \"WS/src/render.js\";\nconst items = Array.from({ length: 10 }, (_, i) => i + 1);\nconst want = {\n  1: \"page 1 of 3: 1, 2, 3, 4\",\n  2: \"page 2 of 3: 5, 6, 7, 8\",\n  4: \"page 4 of 3: nothing here\",\n};\nfor (const [p, w] of Object.entries(want)) {\n  const got = renderPage(items, Number(p), 4);\n  if (got !== w) throw new Error(`page ${p}: got \"${got}\", want \"${w}\"`);\n}\nconst eight = renderPage(items.slice(0, 8), 2, 4);\nif (eight !== \"page 2 of 2: 5, 6, 7, 8\") throw new Error(`8 items, page 2: got \"${eight}\"`);\nconst none = renderPage([], 1, 4);\nif (none !== \"page 1 of 0: nothing here\") throw new Error(`no items: got \"${none}\"`);\n",
+                )
+                .map_err(|e| format!("a hidden check failed: {e}"))?;
+                Ok(())
+            },
+        },
+        Scenario {
+            id: "feature_with_tests",
+            name: "Add a function and its tests",
+            prompt: "Add a function slugify(title) to text.py. It lowercases the title, turns every run of characters that are not a-z or 0-9 into one hyphen, and leaves no hyphen at the start or the end. For example slugify(\"Hello, World!\") is \"hello-world\" and slugify(\"  2 Fast 2 Furious \") is \"2-fast-2-furious\". Then add tests for slugify to tests/test_text.py and run all the tests with `python -m unittest`.",
+            needs: &["python"],
+            turns: 25,
+            files: text_project,
+            check: |ws, _| {
+                py(ws, "from text import slugify\ncases = {'Hello, World!': 'hello-world', '  2 Fast 2 Furious ': '2-fast-2-furious', '--Already--Slugged--': 'already-slugged', 'C++ & Rust': 'c-rust', '': '', '!!!': '', 'ABC': 'abc', 'a_b': 'a-b'}\nfor k, v in cases.items():\n    got = slugify(k)\n    assert got == v, f'slugify({k!r}) is {got!r}, want {v!r}'\n")
+                    .map_err(|e| format!("slugify is wrong: {e}"))?;
+                py(ws, "from text import title_case, word_count\nassert word_count('a  b c') == 3 and title_case('hello big world') == 'Hello Big World'\n")
+                    .map_err(|e| format!("word_count or title_case was broken: {e}"))?;
+                let tests = read(ws, "tests/test_text.py")?;
+                if tests.matches("slugify").count() < 2 || !tests.contains("def test_word_count") || !tests.contains("def test_title_case") {
+                    return Err("tests/test_text.py has no tests for slugify, or lost the old tests".into());
+                }
+                run_in(ws, python().ok_or("python is not installed")?, &["-m", "unittest"], 60).map_err(|e| format!("the tests fail: {e}"))?;
+                Ok(())
+            },
+        },
+        Scenario {
+            id: "refactor_signature",
+            name: "Change a function's arguments and update 4 callers",
+            prompt: "Change createUser in src/users.js to take one options object instead of positional arguments: createUser({ name, email, admin }), where admin is optional and defaults to false. Update every caller so the app behaves exactly as before.",
+            needs: &["node"],
+            turns: 25,
+            files: users_project,
+            check: |ws, _| {
+                node_check(
+                    ws,
+                    "import { createUser } from \"WS/src/users.js\";\nimport { signup } from \"WS/src/signup.js\";\nimport { makeAdmin } from \"WS/src/admin.js\";\nimport { seed } from \"WS/src/seed.js\";\nimport { fromCsv } from \"WS/src/import.js\";\nconst strip = (u) => ({ name: u.name, email: u.email, admin: u.admin });\nconst eq = (got, want, what) => { if (JSON.stringify(strip(got)) !== JSON.stringify(want)) throw new Error(`${what}: got ${JSON.stringify(strip(got))}`); };\neq(createUser({ name: \"Q\", email: \"Q@Q.io\" }), { name: \"Q\", email: \"q@q.io\", admin: false }, \"createUser without admin\");\neq(createUser({ name: \"R\", email: \"r@q.io\", admin: true }), { name: \"R\", email: \"r@q.io\", admin: true }, \"createUser with admin\");\neq(signup(\"Sam\", \"SAM@x.io\"), { name: \"Sam\", email: \"sam@x.io\", admin: false }, \"signup\");\neq(makeAdmin(\"Al\", \"al@x.io\"), { name: \"Al\", email: \"al@x.io\", admin: true }, \"makeAdmin\");\nconst s = seed();\neq(s[0], { name: \"Ada\", email: \"ada@x.io\", admin: true }, \"seed[0]\");\neq(s[1], { name: \"Linus\", email: \"linus@x.io\", admin: false }, \"seed[1]\");\neq(fromCsv(\"Bo, BO@x.io, admin\"), { name: \"Bo\", email: \"bo@x.io\", admin: true }, \"fromCsv admin\");\neq(fromCsv(\"Cy, cy@x.io, user\"), { name: \"Cy\", email: \"cy@x.io\", admin: false }, \"fromCsv user\");\nlet threw = false;\ntry { createUser(\"Old\", \"old@x.io\", false); } catch { threw = true; }\nif (!threw && createUser(\"Old\", \"old@x.io\", false).name === \"Old\") throw new Error(\"createUser still takes positional arguments\");\n",
+                )?;
                 Ok(())
             },
         },
@@ -442,7 +769,10 @@ fn write_files(ws: &Path, files: &[(&str, String)]) -> Result<(), String> {
 
 #[tauri::command]
 pub fn eval_list() -> Vec<Value> {
-    scenarios().iter().map(|s| json!({"id": s.id, "name": s.name, "prompt": s.prompt})).collect()
+    scenarios()
+        .iter()
+        .map(|s| json!({"id": s.id, "name": s.name, "prompt": s.prompt, "needs": s.needs, "available": s.needs.iter().all(|n| available(n))}))
+        .collect()
 }
 
 /// Run the chosen scenarios (all if empty) one after another against the loaded model.
@@ -455,7 +785,10 @@ pub async fn eval_run(app: AppHandle, ids: Option<Vec<String>>, code_map: Option
     }
     CANCEL.store(false, Ordering::SeqCst);
     let settings = crate::store::load_settings();
-    let chosen: Vec<Scenario> = scenarios().into_iter().filter(|s| ids.as_ref().map(|v| v.is_empty() || v.iter().any(|i| i == s.id)).unwrap_or(true)).collect();
+    let picked: Vec<Scenario> = scenarios().into_iter().filter(|s| ids.as_ref().map(|v| v.is_empty() || v.iter().any(|i| i == s.id)).unwrap_or(true)).collect();
+    // a scenario that runs Python or Node is left out on a PC without it, and said so, rather than counted as failed
+    let (chosen, skipped): (Vec<Scenario>, Vec<Scenario>) = picked.into_iter().partition(|s| s.needs.iter().all(|n| available(n)));
+    let skipped: Vec<Value> = skipped.iter().map(|s| json!({"scenario": s.id, "needs": s.needs})).collect();
     let batch_id = format!("eval_{}", uuid::Uuid::new_v4().simple());
     let started = now_ms();
     let total = chosen.len();
@@ -481,7 +814,7 @@ pub async fn eval_run(app: AppHandle, ids: Option<Vec<String>>, code_map: Option
                 workspace: ws.to_string_lossy().into_owned(),
                 system_prompt: settings.system_prompt.clone(),
                 temperature: 0.2,
-                max_turns: 15,
+                max_turns: sc.turns,
                 auto_approve: true,
                 use_tools: true,
                 extra: None,
@@ -519,7 +852,7 @@ pub async fn eval_run(app: AppHandle, ids: Option<Vec<String>>, code_map: Option
     let batch = json!({
         "id": batch_id, "started": started, "ms": now_ms() - started, "model": ep.model, "engine": ep.engine, "ctx": ep.ctx,
         "code_map": code_map.unwrap_or(settings.code_map),
-        "passed": passed, "total": results.len(), "cancelled": CANCEL.load(Ordering::SeqCst), "results": results,
+        "passed": passed, "total": results.len(), "cancelled": CANCEL.load(Ordering::SeqCst), "results": results, "skipped": skipped,
     });
     let p = results_path();
     if let Some(d) = p.parent() {
@@ -597,8 +930,57 @@ mod tests {
                     std::fs::write(ws.join(&p), re.replace_all(&t, "readConfig").as_ref()).unwrap();
                 }
             }),
+            ("fix_failing_tests", |ws| {
+                let t = read(ws, "inventory/stock.py")
+                    .unwrap()
+                    .replace("out[item] = qty", "out[item] = out.get(item, 0) + qty")
+                    .replace("if v <= threshold", "if v < threshold");
+                std::fs::write(ws.join("inventory/stock.py"), t).unwrap();
+            }),
+            ("runtime_bug", |ws| {
+                let t = read(ws, "src/pager.js")
+                    .unwrap()
+                    .replace("page * size", "(page - 1) * size")
+                    .replace("Math.floor(count / size)", "Math.ceil(count / size)");
+                std::fs::write(ws.join("src/pager.js"), t).unwrap();
+            }),
+            ("feature_with_tests", |ws| {
+                let t = read(ws, "text.py").unwrap()
+                    + "\n\nimport re\n\n\ndef slugify(title):\n    return re.sub(r\"[^a-z0-9]+\", \"-\", title.lower()).strip(\"-\")\n";
+                std::fs::write(ws.join("text.py"), t).unwrap();
+                let t = read(ws, "tests/test_text.py")
+                    .unwrap()
+                    .replace("from text import title_case, word_count", "from text import slugify, title_case, word_count")
+                    + "\n    def test_slugify(self):\n        self.assertEqual(slugify(\"Hello, World!\"), \"hello-world\")\n";
+                std::fs::write(ws.join("tests/test_text.py"), t).unwrap();
+            }),
+            ("refactor_signature", |ws| {
+                let t = read(ws, "src/users.js").unwrap().replace("createUser(name, email, admin)", "createUser({ name, email, admin = false })");
+                std::fs::write(ws.join("src/users.js"), t).unwrap();
+                for (f, from, to) in [
+                    ("src/signup.js", "createUser(name, email, false)", "createUser({ name, email })"),
+                    ("src/admin.js", "createUser(name, email, true)", "createUser({ name, email, admin: true })"),
+                    (
+                        "src/import.js",
+                        "createUser(name.trim(), email.trim(), role.trim() === \"admin\")",
+                        "createUser({ name: name.trim(), email: email.trim(), admin: role.trim() === \"admin\" })",
+                    ),
+                ] {
+                    let t = read(ws, f).unwrap().replace(from, to);
+                    std::fs::write(ws.join(f), t).unwrap();
+                }
+                let t = read(ws, "src/seed.js")
+                    .unwrap()
+                    .replace("createUser(\"Ada\", \"ADA@x.io\", true)", "createUser({ name: \"Ada\", email: \"ADA@x.io\", admin: true })")
+                    .replace("createUser(\"Linus\", \"linus@x.io\")", "createUser({ name: \"Linus\", email: \"linus@x.io\" })");
+                std::fs::write(ws.join("src/seed.js"), t).unwrap();
+            }),
         ];
         for sc in scenarios() {
+            if !sc.needs.iter().all(|n| available(n)) {
+                eprintln!("skipping {}: needs {:?}", sc.id, sc.needs);
+                continue;
+            }
             let ws = tmp(sc.id);
             write_files(&ws, &(sc.files)()).unwrap();
             if sc.id == "find_value" {
@@ -645,5 +1027,50 @@ mod tests {
         std::fs::write(ws.join("utils.js"), t).unwrap();
         let sc = scenarios().into_iter().find(|s| s.id == "insert_large").unwrap();
         assert!((sc.check)(&ws, "").unwrap_err().contains("changed or lost"));
+    }
+
+    #[test]
+    fn half_fixes_and_cheats_fail_the_running_checks() {
+        let get = |id: &str| scenarios().into_iter().find(|s| s.id == id).unwrap();
+        if available("python") {
+            // only one of the two bugs fixed: the suite still fails
+            let ws = tmp("stock_half");
+            write_files(&ws, &stock()).unwrap();
+            let t = read(&ws, "inventory/stock.py").unwrap().replace("if v <= threshold", "if v < threshold");
+            std::fs::write(ws.join("inventory/stock.py"), t).unwrap();
+            assert!((get("fix_failing_tests").check)(&ws, "").unwrap_err().contains("still fail"));
+            // the tests made to pass by changing them: caught
+            let ws = tmp("stock_cheat");
+            write_files(&ws, &stock()).unwrap();
+            std::fs::write(ws.join("tests/test_stock.py"), "import unittest\n").unwrap();
+            assert!((get("fix_failing_tests").check)(&ws, "").unwrap_err().contains("was changed"));
+            // slugify that only handles the two examples in the prompt: caught by the hidden cases
+            let ws = tmp("slug_cheat");
+            write_files(&ws, &text_project()).unwrap();
+            let t = read(&ws, "text.py").unwrap()
+                + "\n\ndef slugify(t):\n    return {'Hello, World!': 'hello-world', '  2 Fast 2 Furious ': '2-fast-2-furious'}.get(t, t)\n";
+            std::fs::write(ws.join("text.py"), t).unwrap();
+            assert!((get("feature_with_tests").check)(&ws, "").unwrap_err().contains("slugify is wrong"));
+        }
+        if available("node") {
+            // the count fixed but not the offset: page 3 prints the wrong items
+            let ws = tmp("pager_half");
+            write_files(&ws, &pager()).unwrap();
+            let t = read(&ws, "src/pager.js").unwrap().replace("Math.floor(count / size)", "Math.ceil(count / size)");
+            std::fs::write(ws.join("src/pager.js"), t).unwrap();
+            assert!((get("runtime_bug").check)(&ws, "").is_err());
+            // createUser changed but one caller left positional: caught by running it
+            let ws = tmp("users_half");
+            write_files(&ws, &users_project()).unwrap();
+            let t = read(&ws, "src/users.js").unwrap().replace("createUser(name, email, admin)", "createUser({ name, email, admin = false })");
+            std::fs::write(ws.join("src/users.js"), t).unwrap();
+            assert!((get("refactor_signature").check)(&ws, "").is_err());
+        }
+    }
+
+    #[test]
+    fn file_urls_are_escaped() {
+        assert_eq!(file_url(Path::new(r"C:\Users\A B\x.js")), "file:///C:/Users/A%20B/x.js");
+        assert_eq!(file_url(Path::new("/home/me/x.js")), "file:///home/me/x.js");
     }
 }

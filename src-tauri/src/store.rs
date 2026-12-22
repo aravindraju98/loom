@@ -13,10 +13,79 @@ pub fn data_dir() -> PathBuf {
     d
 }
 
+/// Chats made with no folder open (and older chats not yet placed in a folder): the app's data folder.
 fn chats_dir() -> PathBuf {
     let d = data_dir().join("chats");
     let _ = std::fs::create_dir_all(&d);
     d
+}
+
+/// Where a folder's chats are kept: `<folder>\.harness\chats`, so they belong to the folder (and move with it). The
+/// app's data folder when no folder is given, or when the folder can't be written (read-only, a gone network drive).
+pub fn chats_dir_for(ws: &str) -> PathBuf {
+    let w = ws.trim().trim_end_matches(['\\', '/']);
+    if !w.is_empty() && Path::new(w).is_dir() {
+        let d = Path::new(w).join(".harness").join("chats");
+        if ensure_chat_dir(&d).is_ok() {
+            return d;
+        }
+    }
+    chats_dir()
+}
+
+/// Create a folder's chat store, keeping it out of git (chats hold code and command output) and out of the agent's
+/// file searches (old conversations are not the project).
+fn ensure_chat_dir(d: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(d)?;
+    for f in [".gitignore", ".ignore"] {
+        let p = d.join(f);
+        if !p.exists() {
+            std::fs::write(p, "# Harness chats of this folder: not for git or search\n*\n")?;
+        }
+    }
+    Ok(())
+}
+
+/// The open folder's chat store.
+fn current_chats_dir() -> PathBuf {
+    chats_dir_for(&load_settings().workspace)
+}
+
+/// Same folder, whatever the case and trailing separator (Windows paths).
+pub fn same_folder(a: &str, b: &str) -> bool {
+    let n = |s: &str| s.trim().trim_end_matches(['\\', '/']).replace('/', "\\").to_lowercase();
+    !a.trim().is_empty() && n(a) == n(b)
+}
+
+/// Every chat store to look in: the open folder's, recent folders', and the app's own (each once).
+fn all_chat_dirs() -> Vec<(String, PathBuf)> {
+    let s = load_settings();
+    let mut out: Vec<(String, PathBuf)> = vec![];
+    let mut push = |ws: &str| {
+        let w = ws.trim().trim_end_matches(['\\', '/']).to_string();
+        if w.is_empty() || !Path::new(&w).join(".harness").join("chats").is_dir() || out.iter().any(|(f, _)| same_folder(f, &w)) {
+            return;
+        }
+        out.push((w.clone(), Path::new(&w).join(".harness").join("chats")));
+    };
+    push(&s.workspace);
+    for w in &s.recent_workspaces {
+        push(w);
+    }
+    out.push((String::new(), chats_dir()));
+    out
+}
+
+/// The store holding chat `id`: `folder` first when given ("" is the app's own), then every other store.
+fn find_chat_dir(id: &str, folder: Option<&str>) -> Option<PathBuf> {
+    let id = safe_id(id).ok()?;
+    let mut dirs: Vec<PathBuf> = vec![];
+    if let Some(f) = folder {
+        dirs.push(if f.trim().is_empty() { chats_dir() } else { Path::new(f.trim()).join(".harness").join("chats") });
+    }
+    dirs.push(current_chats_dir());
+    dirs.extend(all_chat_dirs().into_iter().map(|(_, d)| d));
+    dirs.into_iter().find(|d| d.join(format!("{id}.json")).is_file())
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -24,6 +93,14 @@ fn chats_dir() -> PathBuf {
 pub struct Settings {
     pub model_dirs: Vec<String>,
     pub polystrata_dir: String,
+    /// where PolyStrata installs save model files (its data folder); empty = PolyStrata's own default
+    pub polystrata_data_dir: String,
+    /// keep the engine's prompt cache on disk: "auto" (off on an SSD, on for a hard disk when faster), "on", "off"
+    pub kv_disk: String,
+    /// its folder for llama.cpp (empty: the app's data folder)
+    pub kv_disk_dir: String,
+    /// the most it may take, in GB
+    pub kv_disk_max_gb: u32,
     pub llama_server: String,
     pub workspace: String,
     pub ctx: u32,
@@ -259,6 +336,10 @@ impl Default for Settings {
             // machine-specific paths are chosen in Settings on first run, not baked in
             model_dirs: vec![],
             polystrata_dir: String::new(),
+            polystrata_data_dir: String::new(),
+            kv_disk: "auto".into(),
+            kv_disk_dir: String::new(),
+            kv_disk_max_gb: 20,
             llama_server: String::new(),
             workspace: String::new(),
             ctx: 32768,
@@ -482,6 +563,9 @@ fn write_index(dir: &Path, m: &Map<String, Value>) -> Result<(), String> {
 pub fn list_chats_in(dir: &Path) -> Vec<Value> {
     let _g = CHATS_LOCK.lk();
     let mut v: Vec<Value> = read_index(dir).into_iter().map(|(id, s)| json!({"id": id, "title": s["title"], "updated": s["updated"]})).collect();
+    if !dir.exists() {
+        v.clear();
+    }
     v.sort_by_key(|j| std::cmp::Reverse(j["updated"].as_u64().unwrap_or(0)));
     v
 }
@@ -510,9 +594,31 @@ pub fn delete_chat_in(dir: &Path, id: &str) -> Result<(), String> {
     write_index(dir, &idx)
 }
 
+/// The open folder's chats, newest first; with `all`, every folder's (recent folders and the app's own), each marked
+/// with its folder ("" for the app's own).
 #[tauri::command]
-pub fn chat_list() -> Vec<Value> {
-    list_chats_in(&chats_dir())
+pub fn chat_list(all: Option<bool>) -> Vec<Value> {
+    let s = load_settings();
+    let here = s.workspace.trim().trim_end_matches(['\\', '/']).to_string();
+    let dirs: Vec<(String, PathBuf)> = if all == Some(true) {
+        all_chat_dirs()
+    } else {
+        let d = current_chats_dir();
+        let folder = if d == chats_dir() { String::new() } else { here };
+        vec![(folder, d)]
+    };
+    let mut out: Vec<Value> = vec![];
+    for (folder, d) in dirs {
+        for mut c in list_chats_in(&d) {
+            if out.iter().any(|x| x["id"] == c["id"]) {
+                continue;
+            }
+            c["folder"] = json!(folder);
+            out.push(c);
+        }
+    }
+    out.sort_by_key(|j| std::cmp::Reverse(j["updated"].as_u64().unwrap_or(0)));
+    out
 }
 
 /// Chats whose title, messages or changed files contain every word of `query` (case ignored), newest first,
@@ -547,7 +653,7 @@ pub fn search_chats_in(dir: &Path, query: &str, limit: usize) -> Vec<Value> {
         // snippet: the first message (not the title) holding the first word
         let snippet =
             lower.iter().zip(&parts).skip(1).find_map(|(l, p)| l.find(words[0].as_str()).map(|at| snippet_at(p, at, words[0].len()))).unwrap_or_default();
-        out.push(json!({"id": id, "title": title, "updated": c["updated"], "snippet": snippet}));
+        out.push(json!({"id": id, "title": title, "updated": c["updated"], "snippet": snippet, "folder": c["folder"].clone()}));
         if out.len() >= limit {
             break;
         }
@@ -565,30 +671,67 @@ fn snippet_at(s: &str, at: usize, len: usize) -> String {
 }
 
 #[tauri::command]
-pub async fn chat_search(query: String) -> Vec<Value> {
-    tokio::task::spawn_blocking(move || search_chats_in(&chats_dir(), &query, 50)).await.unwrap_or_default()
+pub async fn chat_search(query: String, all: Option<bool>) -> Vec<Value> {
+    tokio::task::spawn_blocking(move || {
+        let s = load_settings();
+        let dirs: Vec<(String, PathBuf)> = if all == Some(true) { all_chat_dirs() } else { vec![(s.workspace.clone(), current_chats_dir())] };
+        let mut out = vec![];
+        for (folder, d) in dirs {
+            for mut h in search_chats_in(&d, &query, 50) {
+                h["folder"] = json!(folder);
+                out.push(h);
+            }
+        }
+        out.truncate(50);
+        out
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// A chat, from its folder's store (`folder`: where the list found it) or any store. It carries `workspace`: the folder
+/// it belongs to ("" for the app's own), so the app knows whether the agent may continue it here.
+#[tauri::command]
+pub fn chat_load(id: String, folder: Option<String>) -> Result<Value, String> {
+    let dir = find_chat_dir(&id, folder.as_deref()).ok_or("could not open chat: it is not in this folder or a recent one")?;
+    let t = std::fs::read_to_string(dir.join(format!("{}.json", safe_id(&id)?))).map_err(|e| format!("could not open chat: {e}"))?;
+    let mut j: Value = serde_json::from_str(&t).map_err(|e| format!("chat file is damaged: {e}"))?;
+    if j["workspace"].as_str().unwrap_or("").is_empty() && dir != chats_dir() {
+        // a folder's store: the folder holding it (its .harness\chats)
+        if let Some(ws) = dir.parent().and_then(Path::parent) {
+            j["workspace"] = json!(ws.to_string_lossy());
+        }
+    }
+    Ok(j)
+}
+
+/// Save a chat into the store of the folder it belongs to. A chat that belongs to no folder yet is given the open one
+/// (and leaves the app's own store, so it is not listed twice).
+#[tauri::command]
+pub fn chat_save(id: String, mut chat: Value) -> Result<(), String> {
+    let ws = chat["workspace"].as_str().unwrap_or("").to_string();
+    let here = load_settings().workspace;
+    if ws.is_empty() && !here.trim().is_empty() && Path::new(here.trim()).is_dir() {
+        let dir = chats_dir_for(&here);
+        if dir != chats_dir() {
+            chat["workspace"] = json!(here.trim().trim_end_matches(['\\', '/']));
+            save_chat_in(&dir, &id, &chat)?;
+            let _ = delete_chat_in(&chats_dir(), &id);
+            return Ok(());
+        }
+    }
+    save_chat_in(&chats_dir_for(&ws), &id, &chat)
 }
 
 #[tauri::command]
-pub fn chat_load(id: String) -> Result<Value, String> {
-    let p = chats_dir().join(format!("{}.json", safe_id(&id)?));
-    let t = std::fs::read_to_string(p).map_err(|e| format!("could not open chat: {e}"))?;
-    serde_json::from_str(&t).map_err(|e| format!("chat file is damaged: {e}"))
-}
-
-#[tauri::command]
-pub fn chat_save(id: String, chat: Value) -> Result<(), String> {
-    save_chat_in(&chats_dir(), &id, &chat)
-}
-
-#[tauri::command]
-pub fn chat_rename(id: String, title: String) -> Result<(), String> {
-    let p = chats_dir().join(format!("{}.json", safe_id(&id)?));
+pub fn chat_rename(id: String, title: String, folder: Option<String>) -> Result<(), String> {
+    let dir = find_chat_dir(&id, folder.as_deref()).ok_or("could not find the chat")?;
+    let p = dir.join(format!("{}.json", safe_id(&id)?));
     let t = std::fs::read_to_string(&p).map_err(|e| format!("could not open chat: {e}"))?;
     let mut j: Value = serde_json::from_str(&t).map_err(|e| e.to_string())?;
     let title: String = title.trim().chars().take(120).collect();
     j["title"] = json!(if title.is_empty() { "Untitled".to_string() } else { title });
-    save_chat_in(&chats_dir(), &id, &j)
+    save_chat_in(&dir, &id, &j)
 }
 
 /// Save text the user chose to export (chat as Markdown, logs…) to a path from a save dialog.
@@ -603,12 +746,106 @@ pub fn save_text_file(path: String, text: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn chat_delete(id: String) -> Result<(), String> {
-    delete_chat_in(&chats_dir(), &id)?;
+pub fn chat_delete(id: String, folder: Option<String>) -> Result<(), String> {
+    if let Some(dir) = find_chat_dir(&id, folder.as_deref()) {
+        delete_chat_in(&dir, &id)?;
+    }
     crate::checkpoint::delete_chat(&id);
     crate::frames::delete_chat(&id);
     crate::shots::delete_chat(&id);
+    crate::slotcache::delete_chat(&id);
     Ok(())
+}
+
+/// The folder a chat was about, from the full paths in it (files changed, plans, attachments, tool arguments): the one
+/// of `folders` most of them are inside. None when no path is inside any of them.
+pub fn infer_chat_folder(chat: &Value, folders: &[String]) -> Option<String> {
+    let mut paths: Vec<String> = vec![];
+    for m in chat["messages"].as_array().into_iter().flatten() {
+        let ui = &m["ui"];
+        for p in [&ui["change"]["path"], &ui["plan_doc"]["path"], &ui["approval"]["path"]] {
+            paths.extend(p.as_str().map(String::from));
+        }
+        paths.extend(ui["attachments"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(String::from)));
+        for tc in m["tool_calls"].as_array().into_iter().flatten() {
+            if let Ok(a) = serde_json::from_str::<Value>(tc["function"]["arguments"].as_str().unwrap_or("")) {
+                for k in ["path", "file", "from", "to", "cwd"] {
+                    paths.extend(a[k].as_str().map(String::from));
+                }
+            }
+        }
+    }
+    let norm = |s: &str| s.trim().replace('/', "\\").trim_end_matches('\\').to_lowercase();
+    let mut best: Option<(usize, &String)> = None;
+    for f in folders {
+        let root = format!("{}\\", norm(f));
+        let n = paths.iter().filter(|p| norm(p).starts_with(&root)).count();
+        if n > 0 && best.is_none_or(|(b, _)| n > b) {
+            best = Some((n, f));
+        }
+    }
+    best.map(|(_, f)| f.trim().trim_end_matches(['\\', '/']).to_string())
+}
+
+/// The folder each chat's latest agent run worked in, from the run summaries (`traces\index.jsonl`: chat_id, workspace,
+/// started): the surest sign of where a chat belongs. Only the last 500 runs are kept, so older chats may be missing.
+pub fn run_folders(index_jsonl: &str) -> HashMap<String, String> {
+    let mut latest: HashMap<String, (u64, String)> = HashMap::new();
+    for line in index_jsonl.lines() {
+        let Ok(r) = serde_json::from_str::<Value>(line) else { continue };
+        let (Some(chat), Some(ws)) = (r["chat_id"].as_str(), r["workspace"].as_str()) else { continue };
+        if chat.is_empty() || ws.trim().is_empty() {
+            continue;
+        }
+        let t = r["started"].as_u64().unwrap_or(0);
+        if latest.get(chat).is_none_or(|(old, _)| t >= *old) {
+            latest.insert(chat.to_string(), (t, ws.to_string()));
+        }
+    }
+    latest.into_iter().map(|(c, (_, w))| (c, w)).collect()
+}
+
+/// Move the chats kept in the app's data folder into the folders they belong to (once per chat: what can't be placed
+/// stays, and is tried again at the next start, when there may be more recent folders). A chat is written to its
+/// folder and read back before the old copy is removed. Returns how many moved.
+pub fn place_chats() -> usize {
+    let s = load_settings();
+    let mut folders: Vec<String> = s.recent_workspaces.clone();
+    folders.push(s.workspace.clone());
+    folders.retain(|f| !f.trim().is_empty() && Path::new(f.trim()).is_dir());
+    let global = chats_dir();
+    let runs = run_folders(&std::fs::read_to_string(data_dir().join("traces").join("index.jsonl")).unwrap_or_default());
+    let mut moved = 0;
+    for c in list_chats_in(&global) {
+        let Some(id) = c["id"].as_str() else { continue };
+        let Ok(t) = std::fs::read_to_string(global.join(format!("{id}.json"))) else { continue };
+        let Ok(mut j) = serde_json::from_str::<Value>(&t) else { continue };
+        // its own stamp, else where its runs worked, else the folder its full paths point into
+        let ws = match j["workspace"].as_str().filter(|w| !w.is_empty()) {
+            Some(w) => w.to_string(),
+            None => match runs.get(id).filter(|w| Path::new(w.trim()).is_dir()) {
+                Some(w) => w.trim().trim_end_matches(['\\', '/']).to_string(),
+                None => match infer_chat_folder(&j, &folders) {
+                    Some(f) => f,
+                    None => continue,
+                },
+            },
+        };
+        let dir = chats_dir_for(&ws);
+        if dir == global {
+            continue;
+        }
+        j["workspace"] = json!(ws);
+        let ok = save_chat_in(&dir, id, &j).is_ok()
+            && std::fs::read_to_string(dir.join(format!("{id}.json"))).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).is_some();
+        if ok && delete_chat_in(&global, id).is_ok() {
+            moved += 1;
+        }
+    }
+    if moved > 0 {
+        crate::log::info("chats", &format!("moved {moved} chats into the .harness folders of their projects"));
+    }
+    moved
 }
 
 #[cfg(test)]
@@ -680,5 +917,55 @@ mod tests {
         assert!(old.glass_refract);
         assert_eq!(old.liquid_tint, 30);
         assert!(old.model_configs.is_empty());
+    }
+
+    #[test]
+    fn a_chat_is_placed_in_the_folder_its_paths_are_in() {
+        let chat = json!({"messages": [
+            {"role": "assistant", "tool_calls": [{"function": {"name": "read_file", "arguments": "{\"path\": \"D:\\\\Github\\\\APP DEMO\\\\index.html\"}"}}]},
+            {"role": "tool", "ui": {"change": {"path": "D:\\Github\\APP DEMO\\style.css"}}},
+            {"role": "tool", "ui": {"plan_doc": {"path": "d:/github/app demo/.harness/plans/01-plan.md"}}},
+            {"role": "tool", "ui": {"change": {"path": "D:\\Other\\x.py"}}},
+        ]});
+        let folders = vec![r"D:\Other".to_string(), r"D:\Github\APP DEMO\".to_string(), r"D:\Github\APP".to_string()];
+        // the folder most paths are in; a folder whose name only starts the same ("APP") is not it
+        assert_eq!(infer_chat_folder(&chat, &folders).as_deref(), Some(r"D:\Github\APP DEMO"));
+        assert_eq!(infer_chat_folder(&json!({"messages": [{"role": "user", "content": "hi"}]}), &folders), None);
+        assert!(same_folder(r"D:\A\", "d:/a") && !same_folder("", ""));
+    }
+
+    #[test]
+    fn a_folders_chats_live_in_its_harness_folder_out_of_git_and_search() {
+        let ws = tmp("chatws");
+        let d = chats_dir_for(&ws.to_string_lossy());
+        assert_eq!(d, ws.join(".harness").join("chats"));
+        for f in [".gitignore", ".ignore"] {
+            assert!(std::fs::read_to_string(d.join(f)).unwrap().lines().any(|l| l == "*"));
+        }
+        save_chat_in(&d, "c1", &json!({"id": "c1", "title": "t", "updated": 1, "messages": []})).unwrap();
+        assert_eq!(list_chats_in(&d).len(), 1);
+        // the agent's search tools walk with the ignore crate: the chat is not listed
+        std::fs::write(ws.join("main.py"), "x").unwrap();
+        let seen: Vec<String> = ignore::WalkBuilder::new(&ws).hidden(false).build().flatten().map(|e| e.path().to_string_lossy().into_owned()).collect();
+        assert!(seen.iter().any(|p| p.ends_with("main.py")) && !seen.iter().any(|p| p.ends_with("c1.json")), "{seen:?}");
+        // no folder, or one that is not there: the app's own store
+        assert_eq!(chats_dir_for(""), chats_dir());
+        assert_eq!(chats_dir_for(&ws.join("gone").to_string_lossy()), chats_dir());
+    }
+
+    #[test]
+    fn a_chats_folder_is_where_its_latest_run_worked() {
+        let idx = [
+            r#"{"chat_id":"a","workspace":"D:\\Old","started":10}"#,
+            r#"{"chat_id":"a","workspace":"D:\\New","started":20}"#,
+            r#"{"chat_id":"b","workspace":"","started":5}"#,
+            "not json",
+            r#"{"chat_id":"c","workspace":"E:\\X","started":1}"#,
+        ]
+        .join("\n");
+        let m = run_folders(&idx);
+        assert_eq!(m.get("a").map(String::as_str), Some(r"D:\New"), "the latest run wins");
+        assert_eq!(m.get("c").map(String::as_str), Some(r"E:\X"));
+        assert!(!m.contains_key("b"), "a run with no folder says nothing");
     }
 }

@@ -205,7 +205,7 @@ pub fn schemas(tier: Tier) -> Vec<Value> {
           json!({"steps":{"type":"array","items":{"type":"object","properties":{
                     "step":{"type":"string"},"status":{"type":"string","enum":["pending","in_progress","done"]}},"required":["step","status"]}}}), &["steps"]),
         f("submit_plan", "Show the user a plan to approve before you change anything. Use it when the user asks for a plan, and before a large or risky change. `plan` is Markdown with the sections: ## Goal, ## Changes (each file and what changes in it), ## Steps (numbered, each with how to check it works), ## Risks and questions. After calling it, stop: the user will approve it or edit it first.",
-          json!({"title":{"type":"string","description":"a short name for the plan"},"plan":{"type":"string","description":"the plan, in Markdown"}}), &["plan"]),
+          json!({"title":{"type":"string","description":"a short name for the plan"},"plan":{"type":"string","description":"the plan, in Markdown"},"revises":{"type":"string","description":"only when changing a plan the user already has open: its path (.harness/plans/NN-name.md). The file is replaced by `plan`, which must then be the whole updated plan."}}), &["plan"]),
     ];
     if tier != Tier::Small {
         v.push(f("move_file", "Move or rename a file.", json!({"from":{"type":"string"},"to":{"type":"string"}}), &["from", "to"]));
@@ -326,10 +326,19 @@ fn plan_doc_tool(args: &Value, ctx: &ToolCtx) -> Result<ToolOut, String> {
     let title: String = title.chars().take(120).collect();
     let dir = ctx.ws.join(".harness").join("plans");
     std::fs::create_dir_all(&dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+    // a revision replaces the plan the user has open instead of starting another numbered file
+    let revised = args
+        .get("revises")
+        .and_then(|r| r.as_str())
+        .and_then(|r| r.trim().replace('\\', "/").strip_prefix(".harness/plans/").map(str::to_string))
+        .filter(|n| !n.is_empty() && !n.contains('/') && !n.contains("..") && n.ends_with(".md") && dir.join(n).is_file());
     let next = std::fs::read_dir(&dir)
         .map(|rd| rd.flatten().filter_map(|e| e.file_name().to_string_lossy().split('-').next().and_then(|n| n.parse::<u32>().ok())).max().unwrap_or(0) + 1)
         .unwrap_or(1);
-    let file = dir.join(format!("{next:02}-{}.md", plan_slug(&title)));
+    let file = match &revised {
+        Some(n) => dir.join(n),
+        None => dir.join(format!("{next:02}-{}.md", plan_slug(&title))),
+    };
     let body = if md.starts_with("# ") {
         format!(
             "{md}
@@ -900,9 +909,24 @@ fn current_version(p: &Path) -> Option<String> {
     std::fs::read(p).ok().map(|b| textfile::version_of(&b))
 }
 
+/// The app's own data inside a workspace (`.harness\chats`, `.harness\kvcache`): the agent never changes it.
+pub fn is_app_data(p: &Path) -> bool {
+    let names: Vec<String> = p.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect();
+    names.windows(2).any(|w| w[0] == ".harness" && (w[1] == "chats" || w[1] == "kvcache"))
+}
+
 /// Work out what a mutating tool would do, without touching disk. Errors here go straight back
 /// to the model, without bothering the user for approval.
 pub fn plan(name: &str, args: &Value, ctx: &ToolCtx) -> Result<Change, String> {
+    let c = plan_change(name, args, ctx)?;
+    let to = c.mv.as_ref().and_then(|(_, to)| to.as_deref());
+    if is_app_data(&c.path) || to.is_some_and(is_app_data) {
+        return Err(format!("{} is Harness's own data (saved chats, the prompt cache): it is not part of the project and can't be changed with tools", c.rel));
+    }
+    Ok(c)
+}
+
+fn plan_change(name: &str, args: &Value, ctx: &ToolCtx) -> Result<Change, String> {
     match name {
         "edit_file" => {
             // a call without `path` means the file the model just read or changed: its old_string must be found in
@@ -1276,16 +1300,28 @@ pub async fn run(name: &str, args: &Value, ctx: &ToolCtx) -> Result<ToolOut, Str
             crate::sandbox::confine_or_kill(pid, &ctx.sandbox)?;
             let mut so = child.stdout.take().ok_or("no stdout")?;
             let mut se = child.stderr.take().ok_or("no stderr")?;
+            // listed in the Agent runs view while it runs; its output goes there as it arrives
+            let live = crate::agentruns::begin(&ctx.chat, &cmd, pid);
+            async fn pump<R: tokio::io::AsyncRead + Unpin>(mut r: R, run: &crate::agentruns::Run) -> Vec<u8> {
+                let (mut all, mut buf) = (vec![], vec![0u8; 8192]);
+                while let Ok(n) = r.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    all.extend_from_slice(&buf[..n]);
+                    run.push(&String::from_utf8_lossy(&buf[..n]));
+                }
+                all
+            }
             let fut = async {
-                let mut a = vec![];
-                let mut b = vec![];
-                let (_, _) = tokio::join!(so.read_to_end(&mut a), se.read_to_end(&mut b));
+                let (a, b) = tokio::join!(pump(&mut so, live.run()), pump(&mut se, live.run()));
                 let st = child.wait().await;
                 (a, b, st)
             };
             match tokio::time::timeout(Duration::from_secs(secs), fut).await {
                 Ok((a, b, st)) => {
                     let code = st.ok().and_then(|s| s.code()).unwrap_or(-1);
+                    live.finish(Some(code));
                     let mut out = String::from_utf8_lossy(&a).into_owned();
                     let err = String::from_utf8_lossy(&b);
                     if !err.trim().is_empty() {
@@ -1363,6 +1399,16 @@ let users sign in
         assert_eq!(b.ui.unwrap()["plan_doc"]["rel"], ".harness/plans/02-plan.md");
         assert!(std::fs::read_to_string(ws.join(".harness/plans/02-plan.md")).unwrap().starts_with("# Rework auth"));
         assert!(!needs_approval("submit_plan") && is_builtin("submit_plan"));
+        // a revision replaces the open plan in place; a bad or outside path falls back to a new numbered file
+        let r = run("submit_plan", &json!({"plan": "# Add login\n## Steps\n1. add the form, shorter", "revises": ".harness/plans/01-add-login.md"}), &c)
+            .await
+            .unwrap();
+        assert_eq!(r.ui.unwrap()["plan_doc"]["rel"], ".harness/plans/01-add-login.md");
+        assert!(std::fs::read_to_string(ws.join(".harness/plans/01-add-login.md")).unwrap().contains("shorter"));
+        for bad in ["../secret.md", ".harness/plans/../x.md", ".harness/plans/missing.md"] {
+            let n = run("submit_plan", &json!({"plan": "# Other\n## Steps\n1. step one", "revises": bad}), &c).await.unwrap();
+            assert!(!n.ui.unwrap()["plan_doc"]["rel"].as_str().unwrap().ends_with("01-add-login.md"), "{bad}");
+        }
         let _ = std::fs::remove_dir_all(&ws);
     }
 
@@ -1763,5 +1809,14 @@ let users sign in
         assert_eq!(o.text, "Plan updated: 1/3 done. Next: fix");
         assert_eq!(o.ui.unwrap()["plan"][1]["status"], "in_progress");
         assert!(run("update_plan", &json!({"steps":[]}), &c).await.is_err());
+    }
+
+    #[test]
+    fn the_apps_own_data_in_a_workspace_is_off_limits() {
+        assert!(is_app_data(Path::new(r"D:\proj\.harness\chats\c1.json")));
+        assert!(is_app_data(Path::new(r"D:\proj\.harness\kvcache\slots\x.bin")));
+        assert!(is_app_data(Path::new("/p/.HARNESS/Chats/index.json")));
+        assert!(!is_app_data(Path::new(r"D:\proj\.harness\plans\01-plan.md")), "plans are the agent's to write");
+        assert!(!is_app_data(Path::new(r"D:\proj\src\chats\list.ts")), "a project folder named chats is not it");
     }
 }

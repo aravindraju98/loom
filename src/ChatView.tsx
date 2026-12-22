@@ -8,11 +8,12 @@ import { md } from "./markdown";
 import { isImageFile } from "./images";
 import { exploreSummary, onlyLooked, timeline } from "./timeline";
 import {
-  addImages, agentMode, answerAsk, asking, autoRun, setAutoRun, answerPermission, approvePlan, approvePlanDoc, attachments, busy, chat, imageAttachments, NO_VISION, pendingPlan,
+  addImages, agentMode, guardAskMode, answerAsk, asking, autoRun, setAutoRun, answerPermission, approvePlan, approvePlanDoc, attachments, busy, chat, imageAttachments, NO_VISION, pendingPlan,
   planOpenRequest, removeImage, contextUse, currentPlan, draft, engine, live, pending, planReady,
   regenerate, restoreReq, runError, runStatus, runningTool, send, setAgentMode, settings, stop, stripAttachments, thinking, toast,
-  toolProgress, touched, useTools, nudge, lastRunChanges, paused, continueRun, bgTasks, stopBg,
+  toolProgress, touched, useTools, nudge, lastRunChanges, paused, continueRun, bgTasks, stopBg, chatElsewhere, startNewChat,
 } from "./state";
+import { openWorkspace } from "./workbench/state";
 import type { AgentMode } from "./state";
 import type { RunMode } from "./api";
 import { MentionMenu, useMention } from "./Mention";
@@ -116,9 +117,19 @@ function ThinkPicker() {
 }
 
 /** The plan the model saved: a card in the chat that opens it in the editor, where it can be edited and approved. */
-function PlanDocCard({ d, callId }: { d: NonNullable<NonNullable<Msg["ui"]>["plan_doc"]>; callId: string }) {
+function PlanDocCard({ d, callId, reasoning }: { d: NonNullable<NonNullable<Msg["ui"]>["plan_doc"]>; callId: string; reasoning?: string }) {
   const pending = pendingPlan.value?.callId === callId && !busy.value;
   const latest = [...chat.value.messages].reverse().find((m) => m.ui?.plan_doc)?.tool_call_id === callId;
+  // one card per plan: the newest version of a plan file is the card; an earlier one is a line that says so
+  const versions = chat.value.messages.filter((m) => m.role === "tool" && m.ui?.plan_doc?.path === d.path);
+  const version = versions.findIndex((m) => m.tool_call_id === callId) + 1;
+  if (version > 0 && version < versions.length) {
+    return (
+      <div class="plan-doc-old hint small" title={d.path}>
+        <Icon name="layers" size={12} /> Plan {d.rel} · version {version}, revised below
+      </div>
+    );
+  }
   const label =
     d.state === "build" ? (busy.value && latest ? "building…" : "built")
     : d.state === "auto" ? "approved · automatic"
@@ -129,6 +140,7 @@ function PlanDocCard({ d, callId }: { d: NonNullable<NonNullable<Msg["ui"]>["pla
       <div class="plan-doc-head">
         <Icon name="layers" size={15} />
         <span class="plan-doc-title ellipsis">{d.title}</span>
+        {versions.length > 1 && <span class="hint small">version {versions.length}</span>}
         <span class={`badge ${pending ? "warn" : ""}`}>{label}</span>
       </div>
       <div class="hint small ellipsis" title={d.path}>{d.rel}</div>
@@ -139,6 +151,7 @@ function PlanDocCard({ d, callId }: { d: NonNullable<NonNullable<Msg["ui"]>["pla
         )}
       </div>
       {pending && <div class="hint small">Edit the plan in the editor if you like (Ctrl+S saves). The model reads your version.</div>}
+      {reasoning && <Reasoning text={reasoning} />}
     </div>
   );
 }
@@ -413,7 +426,7 @@ function ChangeView({ c }: { c: FileChange }) {
   return c.diff ? <Diff diff={c.diff} /> : <div class="hint">{c.kind === "delete" ? "File deleted." : c.kind === "move" ? `Moved ${c.path}` : "No diff."}</div>;
 }
 
-function ToolCard({ name, args, result, callId }: { name: string; args: string; result?: Msg; callId: string }) {
+function ToolCard({ name, args, result, callId, reasoning }: { name: string; args: string; result?: Msg; callId: string; reasoning?: string }) {
   const waiting = pending.value?.call_id === callId;
   const running = busy.value && !result && !waiting;
   const cancelled = result?.ui?.cancelled;
@@ -429,7 +442,7 @@ function ToolCard({ name, args, result, callId }: { name: string; args: string; 
           : `${result.ui?.ok === false ? "failed" : "done"}${result.ui?.ms != null ? ` · ${fmtMs(result.ui.ms)}` : ""}`;
   const cls = waiting ? "wait" : running ? "run" : cancelled || !result ? "skip" : result.ui?.ok === false ? "bad" : "ok";
   const target = change?.path ?? argPath(args);
-  if (result?.ui?.plan_doc) return <PlanDocCard d={result.ui.plan_doc} callId={callId} />;
+  if (result?.ui?.plan_doc) return <PlanDocCard d={result.ui.plan_doc} callId={callId} reasoning={reasoning} />;
   if (result?.ui?.plan) {
     const p = result.ui.plan;
     return (
@@ -618,19 +631,15 @@ function approvalOf(m: Msg): NonNullable<NonNullable<Msg["ui"]>["approval"]> | n
 
 function ApprovalMarker({ a, index, m }: { a: NonNullable<NonNullable<Msg["ui"]>["approval"]>; index: number; m: Msg }) {
   const path = a.path;
+  // the plan's card above already opens it: only a plan with no card gets the button here
+  const hasCard = !!path && chat.value.messages.some((x) => x.ui?.plan_doc?.path === path);
   return (
     <div class="msg approval">
       <div class="approval-line" title={a.rel ?? a.title}>
         <Icon name="check" size={13} />
-        {a.mode === "build" ? (
-          <b>Build</b>
-        ) : (
-          <>
-            <b>Plan approved</b>
-            <span class="hint">· {a.mode === "step" ? "step by step" : "automatic"}</span>
-          </>
-        )}
-        {path && <button class="chip-btn open-plan" onClick={() => (planOpenRequest.value = path)}>Open plan</button>}
+        <b>You approved the plan</b>
+        <span class="hint">· {a.mode === "build" ? "build it" : a.mode === "step" ? "step by step" : "automatic"}</span>
+        {path && !hasCard && <button class="chip-btn open-plan" onClick={() => (planOpenRequest.value = path)}>Open plan</button>}
       </div>
       <UserActions index={index} m={m} />
     </div>
@@ -656,7 +665,7 @@ function ExploreGroup({ indexes, all }: { indexes: number[]; all: Msg[] }) {
   const added = changes.reduce((n, c) => n + (c.added ?? 0), 0);
   const removed = changes.reduce((n, c) => n + (c.removed ?? 0), 0);
   // The model's reasoning is not a tool call: it is not listed among the steps (where it used to sit between them), but
-  // folded into one "Thinking" line above the group, all the steps' reasoning in order. Shown only when you click it.
+  // folded into one "Thinking" line at the top of the group, all the steps' reasoning in order: open the group, then it.
   const thoughts = indexes.map((i) => (all[i].reasoning_content ?? "").trim()).filter(Boolean);
   const group = (
     <details class={`tool explore ${asking ? "run" : running ? "run" : failed ? "bad" : "ok"}`}>
@@ -670,6 +679,7 @@ function ExploreGroup({ indexes, all }: { indexes: number[]; all: Msg[] }) {
         </span>
       </summary>
       <div class="explore-body">
+        {thoughts.length > 0 && <Reasoning text={thoughts.join("\n\n")} />}
         {indexes.map((i) => <MessageView key={i} m={all[i]} all={all} index={i} compact noReasoning skipCall={askingFor?.tc.id} />)}
       </div>
     </details>
@@ -679,15 +689,9 @@ function ExploreGroup({ indexes, all }: { indexes: number[]; all: Msg[] }) {
       <ToolCard callId={askingFor.tc.id} name={askingFor.tc.function.name} args={askingFor.tc.function.arguments} />
     </div>
   );
-  const thinking = thoughts.length > 0 && (
-    <div class="msg assistant">
-      <Reasoning text={thoughts.join("\n\n")} />
-    </div>
-  );
   if (!isLastAnswer(all, indexes[indexes.length - 1]) || busy.value) {
     return (
       <>
-        {thinking}
         {group}
         {ask}
       </>
@@ -696,7 +700,6 @@ function ExploreGroup({ indexes, all }: { indexes: number[]; all: Msg[] }) {
   // the run ended on these steps (stopped or cut off): keep Retry in reach
   return (
     <>
-      {thinking}
       {group}
       {ask}
       <div class="msg assistant">
@@ -711,6 +714,14 @@ function ExploreGroup({ indexes, all }: { indexes: number[]; all: Msg[] }) {
       </div>
     </>
   );
+}
+
+/** "bg-2 finished after 27s with exit code 0: `npm test`" (bgtasks.rs status_line) -> its parts. */
+export function bgLine(line: string): { command: string; code: number | null; stopped: boolean; took: string } {
+  const command = /: `([\s\S]*)`\s*$/.exec(line)?.[1] ?? "";
+  const code = /with exit code (-?\d+)/.exec(line);
+  const took = /after ([^:]+?)(?: with exit code| \(no exit code\)|:)/.exec(line)?.[1] ?? "";
+  return { command, code: code ? Number(code[1]) : null, stopped: / was stopped after /.test(line), took };
 }
 
 function MessageView({ m, all, index, compact, skipCall, noReasoning }: { m: Msg; all: Msg[]; index: number; compact?: boolean; skipCall?: string; noReasoning?: boolean }) {
@@ -731,10 +742,17 @@ function MessageView({ m, all, index, compact, skipCall, noReasoning }: { m: Msg
     // "[Background task bg-1]", "bg-1 finished after 2m 13s with exit code 0: `npm run build`", "", "Last output:", …
     const lines = (m.content ?? "").split("\n");
     const out = lines.slice(3).join("\n").replace(/^Last output:\n?/, "");
+    const b = bgLine(lines[1] ?? "");
+    // drawn like the other step rows: what ran, how it ended, the output one click away
     return (
-      <details class="msg notice-line">
-        <summary class="hint small"><Icon name="terminal" size={11} /> {lines[1] || "A background command ended"}</summary>
-        <pre class="bg-out">{out}</pre>
+      <details class={`msg tool explore bgnote ${b.code === 0 ? "ok" : b.stopped ? "skip" : "bad"}`}>
+        <summary title={lines[1]}>
+          <Icon name="terminal" size={12} />
+          <span class="tool-name">Background command</span>
+          <span class="tool-target ellipsis">{b.command || lines[1] || "ended"}</span>
+          <span class="tool-status">{b.stopped ? "stopped" : b.code != null ? `exit ${b.code}` : "ended"}{b.took ? ` · ${b.took}` : ""}</span>
+        </summary>
+        <pre class="bg-out">{out || "(no output)"}</pre>
       </details>
     );
   }
@@ -773,9 +791,11 @@ function MessageView({ m, all, index, compact, skipCall, noReasoning }: { m: Msg
       </div>
     );
   }
+  // a step that only saved a plan: its reasoning goes in the plan's card, not on a line of its own
+  const planOnly = !m.content?.trim() && !!m.tool_calls?.length && m.tool_calls.every((tc) => tc.function.name === "submit_plan");
   return (
     <div class="msg assistant">
-      {!noReasoning && <Reasoning text={m.reasoning_content ?? ""} />}
+      {!noReasoning && !planOnly && <Reasoning text={m.reasoning_content ?? ""} />}
       {m.content ? <Markdown text={m.content} /> : null}
       {m.tool_calls?.filter((tc) => tc.id !== skipCall).map((tc) => (
         <ToolCard
@@ -784,13 +804,14 @@ function MessageView({ m, all, index, compact, skipCall, noReasoning }: { m: Msg
           name={tc.function.name}
           args={tc.function.arguments}
           result={all.find((x) => x.role === "tool" && x.tool_call_id === tc.id)}
+          reasoning={planOnly && !noReasoning ? m.reasoning_content ?? "" : undefined}
         />
       ))}
       {/* speed lines only under what the model said; steps that only call tools stay quiet (Logs has the timings) */}
       {!compact && (m.ui?.cancelled || m.content || isLastAnswer(all, index)) && (
         <div class="meta">
           {m.ui?.cancelled && <span class="badge">Stopped</span>}
-          {m.ui?.tok_s ? <span>{turnMeta(m.ui)}</span> : null}
+          {m.ui?.tok_s ? <span class={`turn-meta ${isLastAnswer(all, index) ? "" : "on-hover"}`}>{turnMeta(m.ui)}</span> : null}
           {isLastAnswer(all, index) && (
             <span class="meta-actions">
               {m.content && (
@@ -908,8 +929,11 @@ function Composer() {
       return;
     }
     const t = text;
-    setText("");
-    void send(t);
+    void guardAskMode(t).then((ok) => {
+      if (!ok) return;
+      setText("");
+      void send(t);
+    });
   };
   return (
     <div class="composer">
@@ -1042,6 +1066,21 @@ function Composer() {
   );
 }
 
+/** In place of the message box, for a chat of another folder: the agent works on the open folder's files. */
+function ElsewhereBar({ folder }: { folder: string }) {
+  return (
+    <div class="elsewhere-bar" role="status">
+      <Icon name="folder" size={14} />
+      <span class="grow">
+        This chat belongs to <b title={folder}>{folder.replace(/[\\/]+$/, "").split(/[\\/]/).pop()}</b>. Open that folder to
+        continue it: here the agent would work on this folder's files.
+      </span>
+      <button class="primary sm" disabled={busy.value} onClick={() => void openWorkspace(folder)}>Open that folder</button>
+      <button class="sm" disabled={busy.value} onClick={() => startNewChat()}>New chat here</button>
+    </div>
+  );
+}
+
 export function ChatView() {
   const scroller = useRef<HTMLDivElement>(null);
   const msgs = chat.value.messages;
@@ -1088,7 +1127,7 @@ export function ChatView() {
       </div>
       <PlanCard />
       <RunChanges />
-      <Composer />
+      {chatElsewhere.value ? <ElsewhereBar folder={chatElsewhere.value} /> : <Composer />}
     </div>
   );
 }

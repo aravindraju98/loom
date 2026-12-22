@@ -324,7 +324,6 @@ export function Explorer() {
         <button class="icon-btn sm" title="New folder" aria-label="New folder" onClick={() => (editing.value = { mode: "new", dir: targetDir(), isDir: true })}><Icon name="folder" size={14} /></button>
         <button class="icon-btn sm" title="Refresh" aria-label="Refresh" onClick={() => { for (const d of Object.keys(children.value)) void loadDir(d); }}><Icon name="refresh" size={14} /></button>
         <button class="icon-btn sm" title="Collapse folders" aria-label="Collapse folders" onClick={() => (expanded.value = new Set())}><Icon name="chevron" size={14} /></button>
-        <button class="icon-btn sm" title="Open another folder (Ctrl+O)" aria-label="Open another folder" onClick={() => void choose()}><Icon name="folderOpen" size={14} /></button>
       </div>
       <div class="explorer-filter">
         <input placeholder="Filter files" aria-label="Filter files" value={filter} onInput={(e) => setFilter((e.target as HTMLInputElement).value)} />

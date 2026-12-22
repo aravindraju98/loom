@@ -56,6 +56,14 @@ export const highlight = HighlightStyle.define([
   { tag: [t.emphasis], fontStyle: "italic" },
   { tag: [t.strong], fontWeight: "500" },
   { tag: [t.invalid, t.deleted], color: "var(--bad)" },
+  // variables and the rest, so code reads in more than keywords and strings (the theme's "Variables" colour was never used)
+  // --syn-ident is the editor's own variable colour (the stock dark themes set one); other themes use their "Variables" colour
+  { tag: [t.variableName, t.definition(t.variableName), t.local(t.variableName)], color: "var(--syn-ident, var(--syn-var))" },
+  { tag: [t.standard(t.variableName), t.special(t.variableName), t.self], color: "var(--syn-type)" },
+  { tag: [t.constant(t.variableName), t.constant(t.propertyName), t.escape, t.character, t.unit, t.color], color: "var(--syn-num)" },
+  { tag: [t.operator, t.derefOperator, t.punctuation, t.bracket, t.separator], color: "var(--text-2)" },
+  { tag: [t.angleBracket], color: "var(--text-3)" },
+  { tag: [t.documentMeta, t.meta, t.processingInstruction], color: "var(--syn-com)" },
 ]);
 
 /* ---------- languages (loaded on demand) ---------- */

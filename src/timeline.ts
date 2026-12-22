@@ -1,5 +1,5 @@
-// How the chat lays out a run: runs of tool steps the model took without saying anything (reading, searching,
-// editing, running commands, ticking plan steps) are folded into one line, so the conversation shows what the
+// How the chat lays out a run: runs of tool steps the model took without saying anything more than a short caption
+// (reading, searching, editing, running commands, ticking plan steps) are folded into one line, so the conversation shows what the
 // model said. Plan progress is pinned above the message box instead; a saved plan document stays visible.
 import type { Msg } from "./api";
 
@@ -13,8 +13,22 @@ export type TimelineItem =
   | { kind: "msg"; index: number }
   | { kind: "explore"; indexes: number[] };
 
+/**
+ * What the model says while it works, before its next steps ("Now the CSS with the glassmorphism look:", or one paragraph
+ * on what it is about to fix): folded in with those steps, where it reads as their caption. More than one paragraph,
+ * a list, a heading, code or a long text is an answer and stays in the conversation (a final answer has no steps after
+ * it, so it is never folded).
+ */
+export function isNarration(text: string): boolean {
+  const t = text.trim();
+  return t.length <= 600 && !t.includes("\n\n") && !t.includes("```") && !/^\s*([-*+>|#]|\d+\.)\s/m.test(t);
+}
+
 const foldable = (m: Msg) =>
-  m.role === "assistant" && !(m.content ?? "").trim() && !!m.tool_calls?.length && m.tool_calls.every((t) => !MILESTONES.has(t.function.name));
+  m.role === "assistant" &&
+  !!m.tool_calls?.length &&
+  m.tool_calls.every((t) => !MILESTONES.has(t.function.name)) &&
+  (!(m.content ?? "").trim() || isNarration(m.content ?? ""));
 
 /** Messages in order, with runs of silent tool steps (2 or more tool calls together) grouped. */
 export function timeline(msgs: Msg[]): TimelineItem[] {

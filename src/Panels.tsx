@@ -8,6 +8,7 @@ import {
 
 import { Icon } from "./icons";
 import { openLoadDialog } from "./loadDialogState";
+import { PolySetupDialog } from "./PolySetup";
 import { RemoteEndpoints } from "./ServerPanel";
 
 const ENGINE_LABEL: Record<string, string> = { polystrata: "PolyStrata", llama: "llama.cpp", openai: "remote" };
@@ -16,6 +17,7 @@ const ENGINE_LABEL: Record<string, string> = { polystrata: "PolyStrata", llama: 
 
 export function ModelsPanel() {
   const [log, setLog] = useState<string[] | null>(null);
+  const [setupFor, setSetupFor] = useState<{ id: string; name: string } | null>(null);
   const st = engine.value;
   useEffect(() => {
     if (log === null) return;
@@ -60,8 +62,8 @@ export function ModelsPanel() {
               </div>
               {m.moe && !m.profile && (
                 <div class="hint small">
-                  No PolyStrata config for this model in your PolyStrata folders.{" "}
-                  <button class="link-btn" onClick={() => openSettings("download")}>Set it up</button> or add the PolyStrata folder that has it in{" "}
+                  Not set up for PolyStrata.{" "}
+                  <button class="link-btn" onClick={() => setSetupFor({ id: m.id, name: m.name })}>Set it up</button>, or add the PolyStrata folder that has it in{" "}
                   <button class="link-btn" onClick={() => openSettings("agent")}>Agent settings</button>.
                 </div>
               )}
@@ -87,6 +89,7 @@ export function ModelsPanel() {
           </div>
         );
       })}
+      {setupFor && <PolySetupDialog model={setupFor.id} name={setupFor.name} onClose={() => setSetupFor(null)} />}
       <details class="fold">
         <summary>Remote endpoints</summary>
         <RemoteEndpoints />

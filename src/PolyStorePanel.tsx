@@ -230,7 +230,7 @@ function PlanDialog({ dir, fam, size, cat, onClose }: { dir: string; fam: PolyFa
     };
   }, [dir, args]);
   const set = <K extends keyof PolyInstallArgs>(k: K, v: PolyInstallArgs[K]) => setArgs({ ...args, [k]: v });
-  const browse = async (k: "data_dir" | "gguf_dir") => {
+  const browse = async (k: "gguf_dir") => {
     const picked = await pickFolder({ directory: true, multiple: false }).catch(() => null);
     if (typeof picked === "string") set(k, picked);
   };
@@ -286,13 +286,12 @@ function PlanDialog({ dir, fam, size, cat, onClose }: { dir: string; fam: PolyFa
           <span class="hint small">A drafter lets the model write several words per step: usually faster, same answers. You can change it later in the model's load options.</span>
         </label>
         <div class="field">
-          Save the model in
+          Saved in
           <div class="row">
-            <span class="grow ellipsis" title={plan?.data_folder}>{args.data_dir || plan?.data_folder || "…"}</span>
-            <button class="sm" onClick={() => void browse("data_dir")}>Change…</button>
-            {args.data_dir && <button class="sm" onClick={() => set("data_dir", undefined)}>Default</button>}
+            <span class="grow ellipsis" title={plan?.data_folder}>{plan?.data_folder || "…"}</span>
+            <button class="sm" onClick={() => { onClose(); openSettings("runtimes"); }}>Change for all models…</button>
           </div>
-          <span class="hint small">PolyStrata accepts its current data folder or a new folder whose name starts with “PolyStrata”.</span>
+          <span class="hint small">One folder for every PolyStrata model, set in Settings → Runtimes.</span>
         </div>
         <div class="field">
           Already downloaded these files?
@@ -346,10 +345,13 @@ export function PolyStorePanel() {
       <div class="ps-empty">
         <p>PolyStrata isn't set up here yet. It runs large mixture-of-experts models by keeping most of the model in RAM.</p>
         <p class="hint">
-          Get it from <a href="https://github.com/simplexai-labs/PolyStrata" target="_blank" rel="noreferrer">github.com/simplexai-labs/PolyStrata</a>,
-          then add its folder under Settings → Agent → PolyStrata folders.
+          <b>Install PolyStrata</b> downloads and sets it up for you (Settings → Runtimes). Already have it? Add its folder under
+          Settings → Agent → PolyStrata folders. Source: <a href="https://github.com/simplexai-labs/PolyStrata" target="_blank" rel="noreferrer">github.com/simplexai-labs/PolyStrata</a>.
         </p>
-        <button onClick={() => openSettings("agent")}>Open Agent settings</button>
+        <div class="row">
+          <button class="primary" onClick={() => openSettings("runtimes")}>Install PolyStrata</button>
+          <button onClick={() => openSettings("agent")}>Open Agent settings</button>
+        </div>
       </div>
     );
   }

@@ -1,5 +1,19 @@
 import { describe, expect, it } from "vitest";
-import { wantsPlan } from "../planIntent";
+import { approvesPlan, asksForChanges, wantsPlan } from "../planIntent";
+
+describe("approving a waiting plan by typing", () => {
+  it("accepts short go-ahead messages only", () => {
+    for (const t of ["build it", "Build", "go ahead", "ok, implement the plan", "lgtm", "yes proceed", "do it now"]) expect(approvesPlan(t), t).toBe(true);
+    for (const t of ["", "build it but skip step 2", "make step 2 shorter", "why is step 3 needed?", "don't build yet"]) expect(approvesPlan(t), t).toBe(false);
+  });
+});
+
+describe("asking for changes (Ask mode cannot)", () => {
+  it("flags requests to change things, not questions", () => {
+    for (const t of ["fix the formatBytes bug", "please add a footer", "can you implement the plan", "Now refactor auth.ts", "build it", "create a new file"]) expect(asksForChanges(t), t).toBe(true);
+    for (const t of ["", "how does auth work?", "explain the plan", "what would fixing this involve?", "make me a plan for login", "why was this added"]) expect(asksForChanges(t), t).toBe(false);
+  });
+});
 
 describe("asking for a plan", () => {
   it("is recognised in the usual wordings", () => {

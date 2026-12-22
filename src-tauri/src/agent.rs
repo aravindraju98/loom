@@ -164,7 +164,35 @@ fn is_dotfile(path: &str) -> bool {
 }
 
 /// Told to the model in plan mode (part of the system prompt, so it stays the same on every turn).
-pub const PLAN_PROMPT: &str = "PLAN MODE: you cannot change files or run commands in this mode. Use the read-only tools to look at the code, then call submit_plan with the plan: it is saved as a document the user reads, edits and approves. Do not write the plan as chat text and do not start the work. If the request is too vague to plan, ask your questions first. Write the plan in Markdown with these sections, short and specific:\n## Goal\none or two sentences.\n## Changes\neach file by path, and what changes in it.\n## Steps\nnumbered, in the order you would do them, each with how to check it works.\n## Risks and questions\nanything the user should decide.";
+pub const PLAN_PROMPT: &str = "PLAN MODE: you cannot change code or run commands in this mode (the only file you may edit is the plan document itself). Use the read-only tools to look at the code, then call submit_plan with the plan: it is saved as a document the user reads, edits and approves. Do not write the plan as chat text and do not start the work. If the request is too vague to plan, ask your questions first. Write the plan in Markdown with these sections, short and specific:\n## Goal\none or two sentences.\n## Changes\neach file by path, and what changes in it.\n## Steps\nnumbered, in the order you would do them, each with how to check it works.\n## Risks and questions\nanything the user should decide.";
+
+/// The plan the user has open: the newest submit_plan result, unless an approval came after it (then it is being built).
+fn open_plan(messages: &[Value]) -> Option<String> {
+    for m in messages.iter().rev() {
+        if m["role"] == "user" && m["ui"]["approval"].is_object() {
+            return None;
+        }
+        if let Some(rel) = m["ui"]["plan_doc"]["rel"].as_str() {
+            return Some(rel.to_string());
+        }
+    }
+    None
+}
+
+/// The tools plan mode may use, on the plan document only.
+const PLAN_EDIT_TOOLS: [&str; 2] = ["edit_file", "edit_lines"];
+
+/// A plan document: `.harness/plans/<name>.md`, relative to the workspace, nothing above or below that folder.
+fn is_plan_file(path: &str) -> bool {
+    let p = path.trim().replace('\\', "/");
+    let p = p.strip_prefix("./").unwrap_or(&p);
+    p.strip_prefix(".harness/plans/").is_some_and(|n| !n.is_empty() && !n.contains('/') && !n.contains("..") && n.ends_with(".md"))
+}
+
+/// Plan mode with a plan already on the user's screen: their message is about that plan.
+fn revise_prompt(rel: &str) -> String {
+    format!("The user already has a plan open: {rel}. Their message is about that plan. Read the file first (they may have edited it). If they want it changed, change the file itself with edit_file or edit_lines (path \"{rel}\"): touch only what they asked for and leave the rest as it is. Rewrite it with submit_plan (revises=\"{rel}\") only when most of it changes. If they only ask a question, answer it in text and leave the plan alone. If it is a different task, make a new plan for it. Never start the work: the user presses Build when the plan is right.")
+}
 
 /// Told to the model in every mode that has tools: asking for a plan must not start the work.
 pub const PLAN_REQUEST_HINT: &str = "When the user asks you to plan something, or before a large or risky change, look at the code with the read-only tools, then call submit_plan and stop. Start the work only after the user approves the plan; the approval message names the plan file, which you read first because the user may have edited it. After approval, track progress with update_plan.";
@@ -816,6 +844,8 @@ async fn summarize(client: &reqwest::Client, ep: &crate::engine::Endpoint, log: 
         // a briefing needs no chain of thought, and local reasoning models would spend the budget on it
         body["chat_template_kwargs"] = json!({"enable_thinking": false});
     }
+    // a summary takes the engine's slot: it no longer holds the chat
+    crate::slotcache::slot_taken();
     let mut rq = client.post(format!("{}/v1/chat/completions", ep.base)).timeout(Duration::from_secs(300)).json(&body);
     if !ep.key.is_empty() {
         rq = rq.bearer_auth(&ep.key);
@@ -842,6 +872,8 @@ async fn run_loop(app: AppHandle, a: RunArgs, ctl: Arc<RunCtl>, run: &trace::Run
     let agent = app.state::<Agent>();
     let ep = eng.endpoint().await.ok_or("no model loaded: load one from the Models tab")?;
     run.set(json!({"model": ep.model, "engine": ep.engine, "ctx": ep.ctx, "local": ep.local}));
+    // the model behind the endpoint, for remembering how fast it reads prompts (the prompt cache on disk uses it)
+    let model_key = if ep.local { eng.status().await.model_id } else { String::new() };
     let client = reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).build().map_err(|e| e.to_string())?;
     // pictures a tool returns go back to the model only when it can read them
     let vision = eng.status().await.vision;
@@ -928,7 +960,8 @@ async fn run_loop(app: AppHandle, a: RunArgs, ctl: Arc<RunCtl>, run: &trace::Run
         tool_defs.retain(|d| d["function"]["name"] != "submit_plan");
     }
     if plan_mode || ask_mode {
-        tool_defs.retain(|d| d["function"]["name"].as_str().is_some_and(|n| plan_mode_allows(n, &mcp_ro)));
+        // plan mode may also edit the plan document itself (the call is refused for any other file, see is_plan_file)
+        tool_defs.retain(|d| d["function"]["name"].as_str().is_some_and(|n| plan_mode_allows(n, &mcp_ro) || (plan_mode && PLAN_EDIT_TOOLS.contains(&n))));
     }
     let mode_name = if plan_mode {
         "plan"
@@ -946,6 +979,9 @@ async fn run_loop(app: AppHandle, a: RunArgs, ctl: Arc<RunCtl>, run: &trace::Run
     let (mut instr, mut instr_block): (Option<(String, String)>, String) = (None, String::new());
     if plan_mode {
         sys.push_str(&format!("\n\n{PLAN_PROMPT}"));
+        if let Some(rel) = open_plan(&a.messages) {
+            sys.push_str(&format!("\n\n{}", revise_prompt(&rel)));
+        }
     }
     if ask_mode {
         sys.push_str(&format!("\n\n{ASK_PROMPT}"));
@@ -1112,6 +1148,10 @@ async fn run_loop(app: AppHandle, a: RunArgs, ctl: Arc<RunCtl>, run: &trace::Run
         });
         if ep.local {
             body["cache_prompt"] = json!(true);
+            // the chats' saved caches are kept in llama-server's slot 0: the request runs there
+            if let Some(id) = crate::slotcache::slot_for_request().filter(|_| ep.engine == "llama") {
+                body["id_slot"] = json!(id);
+            }
         }
         if !tool_defs.is_empty() {
             body["tools"] = json!(tool_defs);
@@ -1123,6 +1163,10 @@ async fn run_loop(app: AppHandle, a: RunArgs, ctl: Arc<RunCtl>, run: &trace::Run
             }
         }
 
+        if ep.local {
+            // a chat opened again (another day, after a reload): its saved cache goes back into the engine first
+            crate::slotcache::before_request(&a.chat_id).await;
+        }
         let started = Instant::now();
         let mut attempt = 0;
         let streamed = loop {
@@ -1187,6 +1231,12 @@ async fn run_loop(app: AppHandle, a: RunArgs, ctl: Arc<RunCtl>, run: &trace::Run
             }),
         );
 
+        if let (Some(n), Some(ms)) = (asm.prompt_n, asm.prompt_ms) {
+            crate::kvdisk::note_prefill(&model_key, n, ms);
+        }
+        if let Some(p) = prompt_total {
+            crate::slotcache::after_turn(&a.chat_id, p + toks);
+        }
         run.event(
             "turn",
             json!({
@@ -1373,6 +1423,8 @@ async fn run_loop(app: AppHandle, a: RunArgs, ctl: Arc<RunCtl>, run: &trace::Run
                 (false, e.clone(), None)
             } else if (plan_mode || ask_mode) && name == "mcp_call" && !lazy_read_only(&mcp, target(&args).0, target(&args).1) {
                 (false, "Plan and ask mode only allow tools that look; this one can change things.".to_string(), None)
+            } else if plan_mode && PLAN_EDIT_TOOLS.contains(&name.as_str()) && !args["path"].as_str().is_some_and(is_plan_file) {
+                (false, "In plan mode you can only edit the plan file (.harness/plans/NN-name.md), and `path` must name it.".to_string(), None)
             } else if let Some(Err(e)) = &planned {
                 (false, e.clone(), None)
             } else if let Some(d) = (name == "run_shell").then(|| policy::denied_by(args["command"].as_str().unwrap_or(""), &perms.shell_deny)).flatten() {
@@ -1384,7 +1436,9 @@ async fn run_loop(app: AppHandle, a: RunArgs, ctl: Arc<RunCtl>, run: &trace::Run
                     let (s, t) = target(&args);
                     (!lazy_read_only(&mcp, s, t), playwright::always_ask(t))
                 } else if builtin {
-                    (tools::needs_approval(&name), false)
+                    // the plan document is the one file plan mode edits, and it is meant to be edited: no approval prompt
+                    let plan_edit = plan_mode && PLAN_EDIT_TOOLS.contains(&name.as_str()) && args["path"].as_str().is_some_and(is_plan_file);
+                    (tools::needs_approval(&name) && !plan_edit, false)
                 } else {
                     (!mcp_ro.contains(&name), playwright::always_ask(name.rsplit("__").next().unwrap_or("")))
                 };
@@ -1399,7 +1453,7 @@ async fn run_loop(app: AppHandle, a: RunArgs, ctl: Arc<RunCtl>, run: &trace::Run
                     risky,
                     outside: outside_cmd.as_deref(),
                     dangerous,
-                    dotfile: builtin && paths.iter().any(|p| is_dotfile(p)),
+                    dotfile: builtin && paths.iter().any(|p| is_dotfile(p) && !(plan_mode && is_plan_file(p))),
                     allowed: trusted || agent.always.lk().contains(&(a.chat_id.clone(), gate_name.clone())),
                     listed: name == "run_shell" && policy::allowed_by(cmd, &perms.shell_allow),
                     always_ask,
@@ -1539,7 +1593,10 @@ pub async fn agent_run(app: AppHandle, agent: State<'_, Agent>, args: RunArgs) -
         trace::Run::start(&run_id, json!({"chat_id": args.chat_id, "messages": args.messages.len(), "use_tools": args.use_tools, "workspace": args.workspace}));
     crate::log::write("info", "agent", "run started", Some(&run_id), Some(json!({"chat_id": args.chat_id})));
     tauri::async_runtime::spawn(async move {
+        let chat_id = args.chat_id.clone();
         let r = run_loop(app2.clone(), args, ctl, &run).await;
+        // the chat grew: save its prompt cache when due (in the background)
+        crate::slotcache::after_run(&chat_id);
         match &r {
             Ok(reason) => {
                 run.finish(reason, None);
@@ -1691,6 +1748,20 @@ mod tests {
             assert!(!plan_mode_allows(n, &ro), "{n}");
         }
         assert!(PLAN_PROMPT.contains("submit_plan") && PLAN_REQUEST_HINT.contains("approval"));
+        // a plan on screen is revised in place; once approved it is no longer open
+        let plan = json!({"role":"tool","name":"submit_plan","content":"saved","ui":{"plan_doc":{"rel":".harness/plans/01-a.md"}}});
+        let ask = json!({"role":"user","content":"make step 2 shorter"});
+        let ok = json!({"role":"user","content":"approved","ui":{"approval":{"mode":"build"}}});
+        assert_eq!(open_plan(&[plan.clone(), ask.clone()]).as_deref(), Some(".harness/plans/01-a.md"));
+        assert_eq!(open_plan(&[plan.clone(), ok.clone(), ask.clone()]), None);
+        assert!(open_plan(&[ask]).is_none() && revise_prompt(".harness/plans/01-a.md").contains("edit_file"));
+        // plan mode edits the plan document and nothing else
+        for ok in [".harness/plans/01-a.md", "./.harness/plans/01-a.md", ".harness\\plans\\01-a.md"] {
+            assert!(is_plan_file(ok), "{ok}");
+        }
+        for bad in ["src/main.rs", ".harness/plans/x.txt", ".harness/plans/../x.md", ".harness/plans/sub/x.md", ".harness/settings.md", "/etc/x.md", ""] {
+            assert!(!is_plan_file(bad), "{bad}");
+        }
     }
 
     #[test]
