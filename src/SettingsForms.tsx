@@ -395,6 +395,17 @@ export function AgentSettings() {
         instead of reading files to search. Python, JavaScript/TypeScript, Rust, Go, Java, C/C++ and C#.
       </div>
 
+      <label class="toggle">
+        <input type="checkbox" checked={s.verify_work} onChange={(e) => set("verify_work", (e.target as HTMLInputElement).checked)} />
+        Check its own work: run the project's tests or type-check before finishing
+      </label>
+      <div class="hint">
+        After the agent changes files and says it is done, Harness runs the project's own check (the type-check or tests of a
+        JavaScript or TypeScript, Python, Rust or Go project, whichever is fast) as a step you can see, and the model reads the
+        result and fixes what fails: at most twice a run. It asks the same permission as any command. A folder can name its own
+        check on the first line of <code>.harness\check</code> (or <code>off</code>).
+      </div>
+
       <div class="section-title">Web</div>
       <label class="toggle">
         <input type="checkbox" checked={s.web_tools !== false} onChange={(e) => set("web_tools", (e.target as HTMLInputElement).checked)} />

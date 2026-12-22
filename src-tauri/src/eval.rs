@@ -717,6 +717,8 @@ pub struct EvalResult {
     pub rewrites: u64,
     /// tool calls recovered from text instead of the tool_calls field
     pub recovered: u64,
+    /// checks of its own work the harness ran before the agent finished (verify.rs)
+    pub checks: u64,
     pub completion_tokens: u64,
 }
 
@@ -743,6 +745,7 @@ fn metrics(run_id: &str, r: &mut EvalResult) {
                 }
             }
             Some("recovered_text_calls") => r.recovered += e["count"].as_u64().unwrap_or(1),
+            Some("verify") => r.checks += 1,
             _ => {}
         }
     }
@@ -778,7 +781,7 @@ pub fn eval_list() -> Vec<Value> {
 /// Run the chosen scenarios (all if empty) one after another against the loaded model.
 /// Progress arrives as `eval-progress` events; the finished batch is appended to results.jsonl.
 #[tauri::command]
-pub async fn eval_run(app: AppHandle, ids: Option<Vec<String>>, code_map: Option<bool>) -> Result<Value, String> {
+pub async fn eval_run(app: AppHandle, ids: Option<Vec<String>>, code_map: Option<bool>, verify: Option<bool>) -> Result<Value, String> {
     let ep = app.state::<crate::engine::Engine>().endpoint().await.ok_or("load a model first")?;
     if RUNNING.swap(true, Ordering::SeqCst) {
         return Err("an eval is already running".into());
@@ -822,6 +825,7 @@ pub async fn eval_run(app: AppHandle, ids: Option<Vec<String>>, code_map: Option
                 code_map,
                 mode: None,
                 run_mode: Some("auto".into()),
+                verify,
             };
             let (end, transcript) = run_headless(&app, args).await;
             *CURRENT.lk() = None;
@@ -852,6 +856,7 @@ pub async fn eval_run(app: AppHandle, ids: Option<Vec<String>>, code_map: Option
     let batch = json!({
         "id": batch_id, "started": started, "ms": now_ms() - started, "model": ep.model, "engine": ep.engine, "ctx": ep.ctx,
         "code_map": code_map.unwrap_or(settings.code_map),
+        "verify": verify.unwrap_or(settings.verify_work),
         "passed": passed, "total": results.len(), "cancelled": CANCEL.load(Ordering::SeqCst), "results": results, "skipped": skipped,
     });
     let p = results_path();

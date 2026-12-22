@@ -86,6 +86,9 @@ pub struct RunArgs {
     /// commands: "ask", "allowlist" or "auto" (the switch under the message box); None follows the settings
     #[serde(default)]
     pub run_mode: Option<String>,
+    /// check its own work before finishing (evals); None follows the setting
+    #[serde(default)]
+    pub verify: Option<bool>,
 }
 
 /// What may run without asking (Cursor's auto-run mode and protections).
@@ -1063,7 +1066,11 @@ async fn run_loop(app: AppHandle, a: RunArgs, ctl: Arc<RunCtl>, run: &trace::Run
     // after a failed summary, wait until the history has grown before trying again
     let mut summary_retry_at = 0usize;
     let mut fails = FailStreak::default();
+    let verify_on = a.use_tools && ws.is_some() && a.verify.unwrap_or(perms.verify_work);
+    let mut verify = crate::verify::State::default();
     for turn in 0..a.max_turns.max(1) {
+        // the harness's own check of the changes, when this turn runs one (see below)
+        let mut verify_call: Option<String> = None;
         // the user steered while the model worked: their note goes in before the next turn
         for text in std::mem::take(&mut *ctl.nudges.lk()) {
             let um = json!({"role":"user","content":text,"ui":{"nudge":true}});
@@ -1285,7 +1292,21 @@ async fn run_loop(app: AppHandle, a: RunArgs, ctl: Arc<RunCtl>, run: &trace::Run
                 // a note (or a background task's result) arrived while the model was writing its answer: answer it too
                 continue;
             }
-            return Ok("done");
+            // Before "done": check the changes. The check runs as an ordinary run_shell step of this run (shown in the
+            // chat, through the same approvals), and the model reads its result and fixes what it shows.
+            let due = match (&ws, ctl.is_cancelled()) {
+                (Some(w), false) => crate::verify::next(w, &mut verify, &msgs, verify_on),
+                _ => None,
+            };
+            let Some(plan) = due else {
+                return Ok("done");
+            };
+            let (id, call_args, vm) = crate::verify::step(&plan);
+            msgs.push(vm.clone());
+            emit_msg(&app, &ctl, &a.run_id, &vm);
+            run.event("verify", json!({"command": plan.command, "why": plan.why, "run": verify.runs}));
+            calls = vec![(id.clone(), "run_shell".to_string(), call_args)];
+            verify_call = Some(id);
         }
 
         let mut cancelled = false;
@@ -1323,6 +1344,12 @@ async fn run_loop(app: AppHandle, a: RunArgs, ctl: Arc<RunCtl>, run: &trace::Run
                     let mut ui = json!({"ok":ok,"ms":ms,"cancelled":cancelled});
                     if let Some(s) = shots_made {
                         ui["shots"] = s;
+                    }
+                    // a changed file counts for the check before finishing
+                    if ok && !cancelled {
+                        if let Some(p) = extra.as_ref().and_then(|x| x["path"].as_str()).filter(|_| extra.as_ref().is_some_and(|x| x.get("kind").is_some())) {
+                            verify.changed(p, msgs.len());
+                        }
                     }
                     match extra {
                         Some(x) if x.get("plan").is_some() => ui["plan"] = x["plan"].clone(),
@@ -1556,6 +1583,10 @@ async fn run_loop(app: AppHandle, a: RunArgs, ctl: Arc<RunCtl>, run: &trace::Run
                     output.push_str("\n\n");
                     output.push_str(&note);
                 }
+            }
+            if verify_call.as_deref() == Some(id.as_str()) {
+                output.push_str("\n\n");
+                output.push_str(&crate::verify::result_note(&output, verify.runs));
             }
             let ms = t0.elapsed().as_millis() as u64;
             let outcome = match running {

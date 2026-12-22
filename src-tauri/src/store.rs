@@ -110,6 +110,9 @@ pub struct Settings {
     pub system_prompt: String,
     /// index the workspace's definitions: an overview in the prompt plus the code_map tool
     pub code_map: bool,
+    /// before the agent says it is done after changing files, run the project's own check (type-check, tests) and
+    /// give it the result (verify.rs)
+    pub verify_work: bool,
     /// model id (first shard path) -> "polystrata" | "llama"
     pub engine_overrides: HashMap<String, String>,
 
@@ -347,6 +350,7 @@ impl Default for Settings {
             auto_approve: false,
             temperature: 0.7,
             code_map: true,
+            verify_work: true,
             system_prompt: "You are a helpful assistant running locally. When tools are available, use them to inspect and change files in the workspace instead of guessing. Be concise.".into(),
             engine_overrides: HashMap::new(),
             serve_on_network: false,

@@ -10,6 +10,7 @@ const running = signal(false);
 const live = signal<Record<string, "running" | EvalResult>>({});
 /** code map for the next batch: follow the setting, or force it on/off to compare */
 const mapMode = signal<"setting" | "on" | "off">("setting");
+const verifyMode = signal<"setting" | "on" | "off">("setting");
 let listening = false;
 
 function ensureListener() {
@@ -48,7 +49,11 @@ export function EvalsView() {
     live.value = {};
     setErr("");
     try {
-      const b = await api.evalRun(undefined, mapMode.value === "setting" ? undefined : mapMode.value === "on");
+      const b = await api.evalRun(
+        undefined,
+        mapMode.value === "setting" ? undefined : mapMode.value === "on",
+        verifyMode.value === "setting" ? undefined : verifyMode.value === "on",
+      );
       toast(`Evals: ${b.passed}/${b.total} passed on ${b.model}`, b.passed === b.total ? "success" : "info");
     } catch (e) {
       setErr(errText(e));
@@ -80,6 +85,14 @@ export function EvalsView() {
             <option value="off">off</option>
           </select>
         </label>
+        <label class="inline" title="Run the project's check before the agent finishes, in this run">
+          Self-check{" "}
+          <select value={verifyMode.value} disabled={running.value} onChange={(e) => (verifyMode.value = (e.target as HTMLSelectElement).value as "setting" | "on" | "off")}>
+            <option value="setting">as in Settings</option>
+            <option value="on">on</option>
+            <option value="off">off</option>
+          </select>
+        </label>
         <span class="spacer" />
         <button class="icon-btn" title="Refresh" aria-label="Refresh results" onClick={load}><Icon name="refresh" size={14} /></button>
       </div>
@@ -100,6 +113,7 @@ export function EvalsView() {
                     {r.edit_failures ? ` · ${r.edit_failures} edit misses` : ""}
                     {r.rewrites ? ` · ${r.rewrites} rewrites` : ""}
                     {r.recovered ? ` · ${r.recovered} recovered calls` : ""}
+                    {r.checks ? ` · ${r.checks} self-check${r.checks === 1 ? "" : "s"}` : ""}
                     {!r.passed && r.detail ? ` · ${r.detail}` : ""}
                   </span>
                 )}
@@ -117,13 +131,14 @@ export function EvalsView() {
           <div class="section-title">History</div>
           <table class="eval-table">
             <thead>
-              <tr><th>Model</th><th>Map</th><th>Pass</th><th>Avg time</th><th>Turns</th><th>Edit misses</th><th>Rewrites</th></tr>
+              <tr><th>Model</th><th>Map</th><th>Check</th><th>Pass</th><th>Avg time</th><th>Turns</th><th>Edit misses</th><th>Rewrites</th></tr>
             </thead>
             <tbody>
               {history.map((b) => (
                 <tr key={b.id} title={new Date(b.started).toLocaleString()}>
                   <td class="ellipsis" style={{ maxWidth: 120 }}>{b.model}{b.cancelled ? " (stopped)" : ""}</td>
                   <td>{b.code_map === undefined ? "–" : b.code_map ? "on" : "off"}</td>
+                  <td title="Self-check before finishing">{b.verify === undefined ? "–" : b.verify ? `on · ${b.results.reduce((a, r) => a + (r.checks ?? 0), 0)} run` : "off"}</td>
                   <td class={b.passed === b.total ? "ok" : ""}>{b.passed}/{b.total}</td>
                   <td>{secs(Math.round(avg(b.results.map((r) => r.ms))))}</td>
                   <td>{b.results.reduce((a, r) => a + r.turns, 0)}</td>

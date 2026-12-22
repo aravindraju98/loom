@@ -19,6 +19,8 @@ export interface Settings {
   system_prompt: string;
   /** index the workspace's definitions: overview in the prompt plus the code_map tool */
   code_map: boolean;
+  /** before finishing after changing files, run the project's own check and give the model the result */
+  verify_work: boolean;
   engine_overrides: Record<string, string>;
   serve_on_network: boolean;
   api_key: string;
@@ -566,6 +568,8 @@ export interface EvalResult {
   rewrites: number;
   recovered: number;
   completion_tokens: number;
+  /** checks of its own work the harness ran before the agent finished */
+  checks?: number;
 }
 export interface EvalBatch {
   id: string;
@@ -579,6 +583,8 @@ export interface EvalBatch {
   cancelled: boolean;
   /** whether the code map was on for this batch (missing in batches from older versions) */
   code_map?: boolean;
+  /** whether the agent checked its own work before finishing in this batch (missing in older batches) */
+  verify?: boolean;
   results: EvalResult[];
   /** scenarios left out because a program they need is not installed */
   skipped?: { scenario: string; needs: string[] }[];
@@ -682,8 +688,8 @@ export const api = {
   traceList: (limit?: number, chatId?: string) => invoke<RunSummary[]>("trace_list", { limit, chatId }),
   traceGet: (runId: string) => invoke<{ summary: RunSummary; events: TraceEvent[] }>("trace_get", { runId }),
   evalList: () => invoke<EvalScenario[]>("eval_list"),
-  /** codeMap: force the code map on/off for this batch; undefined follows the setting */
-  evalRun: (ids?: string[], codeMap?: boolean) => invoke<EvalBatch>("eval_run", { ids, codeMap }),
+  /** codeMap, verify: force the code map / the check of its own work on or off for this batch; undefined follows the setting */
+  evalRun: (ids?: string[], codeMap?: boolean, verify?: boolean) => invoke<EvalBatch>("eval_run", { ids, codeMap, verify }),
   evalCancel: () => invoke<void>("eval_cancel"),
   evalResults: (limit?: number) => invoke<EvalBatch[]>("eval_results", { limit }),
   mcpStatus: () => invoke<McpServer[]>("mcp_status"),

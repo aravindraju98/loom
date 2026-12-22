@@ -25,6 +25,7 @@ const settings: Settings = {
   temperature: 0.7,
   system_prompt: "You are a helpful assistant running locally.",
   code_map: true,
+  verify_work: true,
   engine_overrides: {},
   serve_on_network: false,
   api_key: "",

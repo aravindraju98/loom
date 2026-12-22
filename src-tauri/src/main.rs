@@ -38,6 +38,7 @@ mod toolparse;
 mod tools;
 mod trace;
 mod util;
+mod verify;
 mod web;
 mod winfx;
 
