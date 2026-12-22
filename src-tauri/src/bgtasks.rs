@@ -287,7 +287,9 @@ mod tests {
         let r = start(&ws, &chat, "Write-Output 'hello from bg'; exit 3", &Default::default()).unwrap();
         assert!(r.contains("bg-"), "{r}");
         let id = bg_list(chat.clone())[0].id.clone();
-        for _ in 0..200 {
+        // a cold PowerShell on a busy CI runner (other tests start python, node and shells at the same time) can take
+        // well over 20 s to start: wait up to two minutes, returning as soon as it has ended
+        for _ in 0..1200 {
             if !bg_list(chat.clone())[0].running {
                 break;
             }
@@ -311,7 +313,7 @@ mod tests {
         let id = bg_list(chat.clone())[0].id.clone();
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         assert!(stop(&id).unwrap().starts_with("Stopping"));
-        for _ in 0..100 {
+        for _ in 0..600 {
             if !bg_list(chat.clone())[0].running {
                 break;
             }
