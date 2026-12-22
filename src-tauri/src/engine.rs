@@ -110,6 +110,8 @@ pub struct EngineStatus {
     pub uptime_secs: u64,
     /// the loaded model accepts image input (an image projector is loaded; remote endpoints are assumed to)
     pub vision: bool,
+    /// the context window it was started with (0 = unknown), for the context meter before the first reply
+    pub ctx: u32,
 }
 
 /// Does a PolyStrata launch profile load an image reader? (`--mmproj <file>` or `--vision <mode>` other than no/off)
@@ -159,6 +161,7 @@ impl Engine {
                 model_name: format!("{} · {}", r.name, r.model),
                 base_url: r.base,
                 vision: true,
+                ctx: r.ctx,
                 ..Default::default()
             };
         }
@@ -176,6 +179,7 @@ impl Engine {
                 error,
                 uptime_secs: r.started.elapsed().as_secs(),
                 vision: r.vision,
+                ctx: r.ctx,
             },
             None => EngineStatus {
                 state: if state.is_empty() || state == "ready" || state == "loading" { "idle".into() } else { state },
@@ -203,6 +207,9 @@ impl Engine {
     }
 
     pub async fn stop(&self, app: Option<&AppHandle>) {
+        // the chat the engine holds is saved first when due, or it would be read again next time
+        crate::slotcache::flush(Duration::from_secs(60)).await;
+        crate::slotcache::deactivate();
         *self.remote.lk() = None;
         *self.generation.lk() += 1;
         let mut g = self.running.lock().await;
@@ -712,10 +719,20 @@ pub async fn engine_load(
     let my_gen = *eng.generation.lk();
 
     let mut has_vision = m.mmproj.is_some() && vision.unwrap_or(true);
+    // the chats' saved prompt caches: (folder, model tag) when on for this model
+    let mut slot: Option<(std::path::PathBuf, String)> = None;
     let (mut cmd, port, health, display) = if use_engine == "polystrata" {
         let original = m.profile.clone().ok_or("no PolyStrata launch profile (strata-*.json) matches this model")?;
         let profile = patched_profile(&original, &all, Some(&cfg))?;
         has_vision = profile_has_vision(&profile);
+        {
+            let kv = cfg.kv.as_deref().unwrap_or("int8");
+            let (k, v) = crate::kvdisk::poly_kv_types(kv);
+            let per_token = m.kv.bytes_per_token(crate::kvdisk::bytes_per_value(k), crate::kvdisk::bytes_per_value(v));
+            let (dir, line) = crate::kvdisk::engine_slot_dir(&settings, &m.id, per_token);
+            eng.push_log(line);
+            slot = dir.map(|d| (d, crate::slotcache::model_tag("polystrata", &m.id, m.size_bytes, ctx, kv)));
+        }
         // the install the profile came from (several can be configured), else the first configured folder
         let root = models::profile_root(&original)
             .or_else(|| models::polystrata_roots(&settings.polystrata_dir).into_iter().next())
@@ -739,6 +756,15 @@ pub async fn engine_load(
             "--port",
             &port.to_string(),
         ]);
+        // an older PolyStrata server has no slot API: it would refuse the flag and not start
+        if let Some((dir, _)) = &slot {
+            if std::fs::read_to_string(&server).is_ok_and(|t| t.contains("--slot-save-path")) {
+                c.arg("--slot-save-path").arg(dir);
+            } else {
+                eng.push_log("[harness] prompt cache on disk: this PolyStrata has no slot save (update it in Settings → Runtimes)".into());
+                slot = None;
+            }
+        }
         if !settings.api_key.is_empty() {
             c.env("STRATA_API_KEY", &settings.api_key); // env, not argv, so it isn't visible in the process list
         }
@@ -756,6 +782,16 @@ pub async fn engine_load(
         for (k, v) in llama_env(&cfg) {
             eng.push_log(format!("[harness] {k}={v}"));
             c.env(k, v);
+        }
+        let (kk, kv) = kv_types(&settings);
+        let (tk, tv) = (cfg.cache_type_k.clone().unwrap_or(kk), cfg.cache_type_v.clone().unwrap_or(kv));
+        let per_token = m.kv.bytes_per_token(crate::kvdisk::bytes_per_value(&tk), crate::kvdisk::bytes_per_value(&tv));
+        let (dir, line) = crate::kvdisk::engine_slot_dir(&settings, &m.id, per_token);
+        eng.push_log(line);
+        if let Some(d) = dir {
+            // an environment variable: a build without slot save ignores it, where an unknown flag stops the server
+            c.env("LLAMA_ARG_SLOT_SAVE_PATH", &d);
+            slot = Some((d, crate::slotcache::model_tag("llama", &m.id, m.size_bytes, ctx, &format!("{tk}/{tv}"))));
         }
         if !settings.api_key.is_empty() {
             c.env("LLAMA_API_KEY", &settings.api_key);
@@ -797,6 +833,9 @@ pub async fn engine_load(
             ctx,
             vision: has_vision,
         });
+    }
+    if let Some((dir, tag)) = slot {
+        crate::slotcache::activate(dir, tag, &use_engine, port, &settings.api_key, settings.kv_disk_max_gb);
     }
     eng.set_state(&app, "loading", "");
 

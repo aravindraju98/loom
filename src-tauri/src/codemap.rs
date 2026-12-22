@@ -862,6 +862,56 @@ impl CodeMap {
         s
     }
 
+    /// Where `name` is defined, for the editor's Go to Definition: exact name only, top-level definitions first.
+    pub fn locate_defs(&self, name: &str) -> Vec<CodeLoc> {
+        let mut out: Vec<(bool, CodeLoc)> = vec![];
+        for (rel, f) in &self.files {
+            for d in f.symbols.iter().filter(|d| d.name == name) {
+                out.push((
+                    d.local,
+                    CodeLoc {
+                        path: self.root.join(rel).to_string_lossy().into_owned(),
+                        rel: rel.clone(),
+                        line: d.line,
+                        kind: d.kind.clone(),
+                        name: d.name.clone(),
+                        text: d.sig.clone(),
+                        parent: d.parent.clone(),
+                    },
+                ));
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.rel.cmp(&b.1.rel)).then(a.1.line.cmp(&b.1.line)));
+        out.into_iter().map(|(_, l)| l).take(MAX_LOCS).collect()
+    }
+
+    /// Where `name` is called or used as a type, with the line's text, for the editor's Find All References.
+    pub fn locate_refs(&self, name: &str) -> Vec<CodeLoc> {
+        let mut hits: Vec<(&str, u32)> =
+            self.files.iter().flat_map(|(rel, f)| f.refs.iter().filter(|(n, _)| n == name).map(move |(_, l)| (rel.as_str(), *l))).collect();
+        hits.sort();
+        hits.dedup();
+        let mut cache: HashMap<&str, Vec<String>> = HashMap::new();
+        let mut out = vec![];
+        for (rel, line) in hits.into_iter().take(MAX_LOCS) {
+            let lines = cache.entry(rel).or_insert_with(|| {
+                std::fs::read(self.root.join(rel)).map(|b| crate::textfile::decode(&b).text.split('\n').map(String::from).collect()).unwrap_or_default()
+            });
+            let text = lines.get((line as usize).saturating_sub(1)).map(|l| l.trim()).unwrap_or("");
+            let text = if text.len() > 160 { &text[..text.floor_char_boundary(160)] } else { text };
+            out.push(CodeLoc {
+                path: self.root.join(rel).to_string_lossy().into_owned(),
+                rel: rel.to_string(),
+                line,
+                kind: "reference".into(),
+                name: name.to_string(),
+                text: text.to_string(),
+                parent: None,
+            });
+        }
+        out
+    }
+
     fn outline(&self, rel: &str) -> Option<String> {
         let f = self.files.get(rel)?;
         if f.symbols.is_empty() {
@@ -913,6 +963,57 @@ pub fn set_watched(ws: Option<&Path>) {
 pub fn forget(ws: &Path) {
     let key = norm_key(&crate::util::canon(ws).unwrap_or_else(|_| ws.to_path_buf()));
     MAPS.lk().remove(&key);
+}
+
+/// The most places one lookup returns.
+const MAX_LOCS: usize = 200;
+
+/// A place in the workspace the editor can jump to.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct CodeLoc {
+    /// absolute path
+    pub path: String,
+    /// path from the workspace folder, with `/`
+    pub rel: String,
+    /// 1-based
+    pub line: u32,
+    /// function, method, class… or "reference"
+    pub kind: String,
+    pub name: String,
+    /// a definition's first line, or the line a reference is on
+    pub text: String,
+    pub parent: Option<String>,
+}
+
+/// Run a lookup in the open folder's code map on a blocking thread (the first one may index the folder).
+async fn lookup(name: String, f: fn(&CodeMap, &str) -> Vec<CodeLoc>) -> Result<Vec<CodeLoc>, String> {
+    let ok = !name.is_empty() && name.len() <= 100 && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$');
+    if !ok {
+        return Err("that is not a name the code map can look up".into());
+    }
+    let ws = crate::store::load_settings().workspace;
+    if ws.trim().is_empty() {
+        return Err("open a folder first".into());
+    }
+    tokio::task::spawn_blocking(move || {
+        let m = fresh(Path::new(&ws))?;
+        let g = m.lk();
+        Ok(f(&g, &name))
+    })
+    .await
+    .map_err(|e| format!("the code map stopped: {e}"))?
+}
+
+/// Where a function, class or type is defined, in the open folder (the editor's Go to Definition).
+#[tauri::command]
+pub async fn code_defs(name: String) -> Result<Vec<CodeLoc>, String> {
+    lookup(name, CodeMap::locate_defs).await
+}
+
+/// Where it is called or used (the editor's Find All References).
+#[tauri::command]
+pub async fn code_refs(name: String) -> Result<Vec<CodeLoc>, String> {
+    lookup(name, CodeMap::locate_refs).await
 }
 
 /// Overview frozen per chat: later runs in the same chat reuse the exact same text so the system
@@ -1037,6 +1138,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         crate::util::canon(&d).unwrap()
+    }
+
+    #[test]
+    fn locates_definitions_and_references_for_the_editor() {
+        let d = tmp("locate");
+        std::fs::write(d.join("a.rs"), "pub fn price(x: u32) -> u32 { x }\nfn total() -> u32 {\n    price(1) + price(2)\n}\n").unwrap();
+        std::fs::write(d.join("b.py"), "def price(x):\n    return x\n\nprice(3)\n").unwrap();
+        let m = fresh(&d).unwrap();
+        let g = m.lk();
+        let defs = g.locate_defs("price");
+        assert_eq!(defs.iter().map(|l| (l.rel.as_str(), l.line)).collect::<Vec<_>>(), vec![("a.rs", 1), ("b.py", 1)]);
+        assert!(defs[0].path.ends_with("a.rs") && std::path::Path::new(&defs[0].path).is_absolute());
+        assert_eq!(defs[0].kind, "function");
+        let refs = g.locate_refs("price");
+        assert!(refs.iter().any(|r| r.rel == "a.rs" && r.line == 3 && r.text.contains("price(1)")), "{refs:?}");
+        assert!(refs.iter().any(|r| r.rel == "b.py" && r.line == 4));
+        assert!(g.locate_defs("nothing").is_empty());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

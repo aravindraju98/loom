@@ -4,7 +4,7 @@ import { api } from "../api";
 import type { ChatHit, ChatSummary } from "../api";
 import { ChatView } from "../ChatView";
 import { Icon } from "../icons";
-import { busy, chat, chatFilter, chatMarkdown, chats, errText, openChat, removeChat, renameChat, startNewChat, toast } from "../state";
+import { busy, chat, chatFilter, chatMarkdown, chats, errText, openChat, refreshChats, removeChat, renameChat, settings, showAllChats, startNewChat, toast } from "../state";
 import { confirmDialog } from "../ui/Confirm";
 
 function when(ts: number): string {
@@ -29,14 +29,17 @@ async function exportChat() {
   }
 }
 
-async function askDelete(id: string, title: string) {
+/** A folder's name for the chat list ("" is the app's own store: chats made with no folder open). */
+const folderLabel = (f: string | undefined) => (f ? f.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || f : "No folder");
+
+async function askDelete(id: string, title: string, folder?: string) {
   const ok = await confirmDialog({
     title: "Delete chat?",
     body: `"${title || "Untitled"}" and its restore points will be deleted. Files in your workspace are not affected.`,
     confirm: "Delete",
     danger: true,
   });
-  if (ok) await removeChat(id);
+  if (ok) await removeChat(id, folder);
 }
 
 /** `text` with each word of `q` marked. */
@@ -61,18 +64,18 @@ function ChatMenu({ onClose }: { onClose: () => void }) {
       return;
     }
     let alive = true;
-    const t = setTimeout(() => void api.chatSearch(q).then((r) => alive && setHits(r)).catch(() => alive && setHits([])), 150);
+    const t = setTimeout(() => void api.chatSearch(q, showAllChats.value).then((r) => alive && setHits(r)).catch(() => alive && setHits([])), 150);
     return () => {
       alive = false;
       clearTimeout(t);
     };
-  }, [q]);
+  }, [q, showAllChats.value]);
   const byTitle = q ? chats.value.filter((c) => (c.title ?? "").toLowerCase().includes(q)) : chats.value;
   const snippets = new Map(hits.map((h) => [h.id, h.snippet]));
   const list: (ChatSummary & { snippet?: string })[] = q
     ? [
       ...byTitle.map((c) => ({ ...c, snippet: snippets.get(c.id) })),
-      ...hits.filter((h) => !byTitle.some((c) => c.id === h.id)).map((h) => ({ id: h.id, title: h.title, updated: h.updated, snippet: h.snippet })),
+      ...hits.filter((h) => !byTitle.some((c) => c.id === h.id)).map((h) => ({ id: h.id, title: h.title, updated: h.updated, snippet: h.snippet, folder: h.folder })),
     ]
     : chats.value;
 
@@ -83,9 +86,14 @@ function ChatMenu({ onClose }: { onClose: () => void }) {
     return () => window.removeEventListener("mousedown", off);
   }, []);
 
-  const pick = (id: string) => {
+  const pick = (c: ChatSummary) => {
     onClose();
-    void openChat(id);
+    void openChat(c.id, c.folder);
+  };
+  const here = settings.value?.workspace ?? "";
+  const toggleAll = () => {
+    showAllChats.value = !showAllChats.value;
+    void refreshChats();
   };
 
   return (
@@ -101,12 +109,17 @@ function ChatMenu({ onClose }: { onClose: () => void }) {
             if (e.key === "Escape") onClose();
             else if (e.key === "ArrowDown") { e.preventDefault(); setCursor(Math.min(cursor + 1, list.length - 1)); }
             else if (e.key === "ArrowUp") { e.preventDefault(); setCursor(Math.max(cursor - 1, 0)); }
-            else if (e.key === "Enter" && list[cursor]) pick(list[cursor].id);
+            else if (e.key === "Enter" && list[cursor]) pick(list[cursor]);
           }}
         />
       </div>
+      <label class="chat-menu-scope hint small" title="Chats are kept with their folder, in .harness\\chats">
+        <input type="checkbox" checked={showAllChats.value} onChange={toggleAll} />
+        Show chats from all folders
+        {!showAllChats.value && here && <span class="grow ellipsis"> · {folderLabel(here)}</span>}
+      </label>
       <div class="chat-menu-list" role="listbox" aria-label="Chat history">
-        {chats.value.length === 0 && <div class="menu-empty">No chats yet.</div>}
+        {chats.value.length === 0 && <div class="menu-empty">{showAllChats.value ? "No chats yet." : "No chats in this folder yet."}</div>}
         {chats.value.length > 0 && list.length === 0 && <div class="menu-empty">No chats match.</div>}
         {list.map((c, i) => {
           const sel = c.id === chat.value.id;
@@ -119,15 +132,18 @@ function ChatMenu({ onClose }: { onClose: () => void }) {
                   value={c.title ?? ""}
                   ref={(el) => el?.focus()}
                   onKeyDown={(e) => {
-                    if (e.key === "Enter") { void renameChat(c.id, (e.target as HTMLInputElement).value); setRenaming(null); }
+                    if (e.key === "Enter") { void renameChat(c.id, (e.target as HTMLInputElement).value, c.folder); setRenaming(null); }
                     if (e.key === "Escape") setRenaming(null);
                   }}
-                  onBlur={(e) => { void renameChat(c.id, (e.target as HTMLInputElement).value); setRenaming(null); }}
+                  onBlur={(e) => { void renameChat(c.id, (e.target as HTMLInputElement).value, c.folder); setRenaming(null); }}
                 />
               ) : (
-                <button class="chat-row-open" onClick={() => pick(c.id)} onMouseEnter={() => setCursor(i)}>
+                <button class="chat-row-open" onClick={() => pick(c)} onMouseEnter={() => setCursor(i)}>
                   <span class="chat-row-main grow">
                     <span class="ellipsis">{c.title || "Untitled"}</span>
+                    {showAllChats.value && !(c.folder && here && c.folder.toLowerCase() === here.replace(/[\\/]+$/, "").toLowerCase()) && (
+                      <span class="chat-row-folder ellipsis" title={c.folder || "Made with no folder open"}><Icon name="folder" size={10} /> {folderLabel(c.folder)}</span>
+                    )}
                     {c.snippet && <span class="chat-row-snippet ellipsis"><Highlight text={c.snippet} q={q} /></span>}
                   </span>
                   <span class="chat-row-when">{when(c.updated)}</span>
@@ -136,7 +152,7 @@ function ChatMenu({ onClose }: { onClose: () => void }) {
               <button class="icon-btn sm" title="Rename" aria-label={`Rename ${c.title || "chat"}`} onClick={() => setRenaming(c.id)}>
                 <Icon name="pencil" size={12} />
               </button>
-              <button class="icon-btn sm danger" title="Delete" aria-label={`Delete ${c.title || "chat"}`} onClick={() => void askDelete(c.id, c.title ?? "")}>
+              <button class="icon-btn sm danger" title="Delete" aria-label={`Delete ${c.title || "chat"}`} onClick={() => void askDelete(c.id, c.title ?? "", c.folder)}>
                 <Icon name="trash" size={12} />
               </button>
             </div>

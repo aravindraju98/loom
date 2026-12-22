@@ -1,7 +1,7 @@
 import { effect, signal } from "@preact/signals";
 import { open as pickFolder } from "@tauri-apps/plugin-dialog";
 import { api } from "../api";
-import { busy, chat, checkpointIdsFrom, errText, saveSettings, settings, toast } from "../state";
+import { busy, chat, checkpointIdsFrom, errText, refreshChats, sameFolder, saveSettings, settings, startNewChat, toast } from "../state";
 import { confirmDialog } from "../ui/Confirm";
 import { baseName, closeTab, openTab, pinTab, renameTabs } from "./tabs";
 import type { Tab } from "./tabs";
@@ -219,6 +219,10 @@ export async function openWorkspace(dir?: string): Promise<boolean> {
   active.value = null;
   files.value = {};
   dirty.value = new Set();
+  // chats belong to their folder: the list shows the new folder's, and a chat of the old one is not continued here
+  const w = chat.value.workspace ?? "";
+  if (chat.value.messages.length && !(w && sameFolder(w, dir))) startNewChat();
+  void refreshChats();
   return true;
 }
 

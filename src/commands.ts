@@ -63,13 +63,13 @@ const SETTINGS_PAGES: [SettingsSection, string][] = [
   ["permissions", "Permissions and shell"], ["logs", "Logs and evals"],
 ];
 
-const MODES: [AgentMode, string, string][] = [
+export const MODES: [AgentMode, string, string][] = [
   ["agent", "Agent mode", "edits files; commands follow auto-run"],
   ["ask", "Ask mode", "read-only: answers questions"],
   ["plan", "Plan mode", "read-only, then saves a plan to approve"],
 ];
 
-const RUN_MODES: [RunMode, string, string][] = [
+export const RUN_MODES: [RunMode, string, string][] = [
   ["ask", "Ask before every command", ""],
   ["allowlist", "Run only allow-listed commands", "the rest ask"],
   ["auto", "Run every command without asking", "protections still ask"],

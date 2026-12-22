@@ -9,6 +9,9 @@ src-tauri/gen
 scripts/results/
 scripts/*.csv
 
+# a PolyStrata runtime installed inside the project (its engine and Python environment)
+POLYRUNTIME/
+
 # editor and script leftovers
 *.tmp
 

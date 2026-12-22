@@ -35,20 +35,20 @@ interface Menu {
   t: TextTarget;
 }
 
-function selectedText(t: TextTarget): string {
+export function selectedText(t: TextTarget): string {
   if (t.kind === "code") return t.view.state.selection.ranges.map((r) => t.view.state.sliceDoc(r.from, r.to)).join("\n");
   if (t.kind === "field") return t.el.value.slice(t.el.selectionStart ?? 0, t.el.selectionEnd ?? 0);
   return window.getSelection()?.toString() ?? "";
 }
 
-function readOnly(t: TextTarget): boolean {
+export function readOnly(t: TextTarget): boolean {
   if (t.kind === "code") return t.view.state.readOnly;
   if (t.kind === "field") return t.el.readOnly || t.el.disabled;
   return t.kind === "text";
 }
 
 /** Put text where the selection is, the way typing would (undo and the app's input handlers see it). */
-function insert(t: TextTarget, text: string) {
+export function insert(t: TextTarget, text: string) {
   if (t.kind === "code") {
     t.view.dispatch(t.view.state.replaceSelection(text), { userEvent: "input.paste", scrollIntoView: true });
     t.view.focus();
@@ -65,7 +65,7 @@ function insert(t: TextTarget, text: string) {
   }
 }
 
-async function copy(text: string) {
+export async function copy(text: string) {
   try {
     await navigator.clipboard.writeText(text);
   } catch {

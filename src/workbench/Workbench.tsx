@@ -18,6 +18,9 @@ import { baseName } from "./tabs";
 import { togglePalette } from "../commands";
 import { CommandPalette } from "../ui/CommandPalette";
 import { SetupCard, SetupDialog } from "../SetupGuide";
+import { MenuBar } from "../MenuBar";
+import { agentRuns, initTerminal, newTerminal, runFile, showAgentRuns, toggleTerminal } from "../terminal";
+import { TerminalPanel } from "./TerminalPanel";
 
 /** Drag handle between two columns. `side` = which column it resizes. */
 function Splitter({ side }: { side: "explorer" | "chat" }) {
@@ -120,6 +123,12 @@ function StatusBar() {
         {st.state === "ready" ? st.model_name || "model ready" : st.state === "loading" ? "loading model…" : st.state === "error" ? "engine error" : "no model loaded"}
       </button>
       {busy.value && <span class="sb-item">{runStatus.value || "working…"}</span>}
+      {agentRuns.value.some((r) => r.running) && (
+        <button class="sb-item" onClick={() => showAgentRuns()} title="Commands the agent is running: click to watch them">
+          <span class="spinning"><Icon name="refresh" size={11} /></span>
+          {agentRuns.value.filter((r) => r.running).length} agent command{agentRuns.value.filter((r) => r.running).length === 1 ? "" : "s"}
+        </button>
+      )}
       <span class="spacer" />
       {dirtyCount > 0 && <span class="sb-item">{dirtyCount} unsaved</span>}
       {c && <span class="sb-item" title="Prompt tokens of the last turn / context window">ctx {Math.round(c.used / 100) / 10}k / {Math.round(c.ctx / 1000)}k</span>}
@@ -237,6 +246,7 @@ function TitleBar() {
   return (
     <header class="titlebar" data-tauri-drag-region>
       <div class="brand" data-tauri-drag-region>Harness</div>
+      <MenuBar />
       <WorkspaceMenu />
       <span class="title-path ellipsis" data-tauri-drag-region>{rel ? rel.replace(/\\/g, " › ") : ""}</span>
       <span class="spacer" data-tauri-drag-region />
@@ -264,11 +274,22 @@ export function Workbench() {
     void openFile(planPath, true);
   }, [planPath]);
   useEffect(() => {
+    initTerminal();
     const stop = watchAgentChanges();
     const un = onFsChanged((paths) => void onDiskChange(paths));
     let chordK = 0; // time of a Ctrl+K, for Ctrl+K Ctrl+O
     const onKey = (e: KeyboardEvent) => {
+      if (e.key === "F5" && !e.ctrlKey && !e.altKey && !e.shiftKey) {
+        e.preventDefault();
+        runFile(active.value);
+        return;
+      }
       if (!(e.ctrlKey || e.metaKey)) return;
+      if (e.code === "Backquote") {
+        e.preventDefault();
+        void (e.shiftKey ? newTerminal() : toggleTerminal());
+        return;
+      }
       // pressing Ctrl again fires a keydown for Ctrl itself: it must not end a Ctrl+K chord that is waiting for its key
       if (e.key === "Control" || e.key === "Meta" || e.key === "Shift" || e.key === "Alt") return;
       const key = e.key.toLowerCase();
@@ -323,7 +344,10 @@ export function Workbench() {
           <div class="wb-grid" style={{ gridTemplateColumns: cols }}>
             {L.explorerOpen && <Explorer />}
             {L.explorerOpen && <Splitter side="explorer" />}
-            <EditorArea welcome={tabs.value.length === 0 ? <Welcome /> : null} />
+            <div class="wb-center">
+              <EditorArea welcome={tabs.value.length === 0 ? <Welcome /> : null} />
+              <TerminalPanel />
+            </div>
             {L.chatOpen && <Splitter side="chat" />}
             {L.chatOpen && <ChatPanel />}
           </div>

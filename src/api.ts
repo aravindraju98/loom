@@ -4,6 +4,12 @@ import { listen } from "@tauri-apps/api/event";
 export interface Settings {
   model_dirs: string[];
   polystrata_dir: string;
+  polystrata_data_dir: string;
+  /** keep the engine's prompt cache on disk: auto (off on an SSD, on for a hard disk when faster), on, off */
+  kv_disk: "auto" | "on" | "off" | string;
+  /** its folder for llama.cpp (empty: the app's data folder) */
+  kv_disk_dir: string;
+  kv_disk_max_gb: number;
   llama_server: string;
   workspace: string;
   ctx: number;
@@ -204,6 +210,13 @@ export interface PolyCatalog {
   this_pc?: { ram_gb?: number; gpus?: { name: string; vram_gb: number; vendor?: string }[] };
 }
 export interface PolyInstallArgs { family: string; model: string; context?: number; vision?: string; data_dir?: string; gguf_dir?: string; drafter?: "mtp" | "dflash2"; mtp?: "on" | "off" }
+export interface PolyInspect {
+  supported: boolean;
+  verdict: string;
+  details: string;
+  target: string;
+}
+
 export interface PolyPlan {
   title: string; family: string; model: string; context: number; images: string; download_gb: number;
   download_left_gb: number | null; files_complete: boolean | null; partly_downloaded: boolean; ram: string | null;
@@ -261,6 +274,8 @@ export interface EngineStatus {
   uptime_secs: number;
   /** the loaded model can read images (an image projector is loaded); absent from older backends */
   vision?: boolean;
+  /** the context window the loaded model was started with (0 = unknown) */
+  ctx?: number;
 }
 
 export interface ToolCall {
@@ -300,6 +315,8 @@ export interface Msg {
     ms?: number;
     /** prompt size and KV-cache reuse for the turn that produced this message */
     prompt_tokens?: number;
+    /** the context window that turn ran in (0 or missing: unknown) */
+    ctx?: number;
     cache_n?: number;
     prompt_ms?: number;
     /** user messages: restore point for file changes made while answering it */
@@ -370,6 +387,8 @@ export interface Chat {
   title: string;
   updated: number;
   messages: Msg[];
+  /** the folder the chat belongs to (its chats are kept in <folder>\.harness\chats); empty: none yet, or the app's own */
+  workspace?: string;
   /** conversation tails replaced by restoring or editing an earlier message */
   branches?: Branch[];
 }
@@ -386,6 +405,8 @@ export interface ChatSummary {
   id: string;
   title: string | null;
   updated: number;
+  /** the folder whose store holds it ("" for the app's own) */
+  folder?: string;
 }
 
 export interface OpenFile {
@@ -522,7 +543,15 @@ export interface RunSummary {
 
 export type TraceEvent = { kind: string; t: number } & Record<string, unknown>;
 
-export interface EvalScenario { id: string; name: string; prompt: string }
+export interface EvalScenario {
+  id: string;
+  name: string;
+  prompt: string;
+  /** programs the scenario runs to check the result (python, node) */
+  needs?: string[];
+  /** false when one of them is not installed: the scenario is skipped */
+  available?: boolean;
+}
 export interface EvalResult {
   scenario: string;
   name: string;
@@ -551,10 +580,12 @@ export interface EvalBatch {
   /** whether the code map was on for this batch (missing in batches from older versions) */
   code_map?: boolean;
   results: EvalResult[];
+  /** scenarios left out because a program they need is not installed */
+  skipped?: { scenario: string; needs: string[] }[];
 }
 export interface EvalProgress { batch: string; index: number; total: number; scenario: string; status: "running" | "done"; result?: EvalResult }
 
-export interface ChatHit { id: string; title: string; updated: number; snippet: string }
+export interface ChatHit { id: string; title: string; updated: number; snippet: string; folder?: string }
 /** A colour theme published on Open VSX. `icon` is a data: URL or empty. */
 export interface CatalogEntry { id: string; name: string; publisher: string; description: string; downloads: number; version: string; download: string; icon: string }
 export interface CatalogPage { total: number; entries: CatalogEntry[] }
@@ -566,13 +597,13 @@ export const api = {
   settingsSet: (settings: Settings) => invoke<void>("settings_set", { settings }),
   /** merge only these fields into the saved settings; returns the result */
   settingsPatch: (patch: Partial<Settings>) => invoke<Settings>("settings_patch", { patch }),
-  chatList: () => invoke<ChatSummary[]>("chat_list"),
-  chatLoad: (id: string) => invoke<Chat>("chat_load", { id }),
+  chatList: (all?: boolean) => invoke<ChatSummary[]>("chat_list", { all }),
+  chatLoad: (id: string, folder?: string) => invoke<Chat>("chat_load", { id, folder }),
   /** chats containing every word (title, messages, changed files), newest first */
-  chatSearch: (query: string) => invoke<ChatHit[]>("chat_search", { query }),
+  chatSearch: (query: string, all?: boolean) => invoke<ChatHit[]>("chat_search", { query, all }),
   chatSave: (id: string, chat: Chat) => invoke<void>("chat_save", { id, chat }),
-  chatDelete: (id: string) => invoke<void>("chat_delete", { id }),
-  chatRename: (id: string, title: string) => invoke<void>("chat_rename", { id, title }),
+  chatDelete: (id: string, folder?: string) => invoke<void>("chat_delete", { id, folder }),
+  chatRename: (id: string, title: string, folder?: string) => invoke<void>("chat_rename", { id, title, folder }),
   saveTextFile: (path: string, text: string) => invoke<void>("save_text_file", { path, text }),
   modelsScan: () => invoke<ModelEntry[]>("models_scan"),
   engineStatus: () => invoke<EngineStatus>("engine_status"),
@@ -593,6 +624,19 @@ export const api = {
   polystrataLatest: () => invoke<PolyRelease>("polystrata_latest"),
   polystrataInstalls: () => invoke<PolyInstall[]>("polystrata_installs"),
   polystrataUpdate: (dir: string, tag: string) => invoke<void>("polystrata_update", { dir, tag }),
+  polystrataInstall: (dir: string, tag: string) => invoke<void>("polystrata_install", { dir, tag }),
+  polyInspect: (dir: string, model: string) => invoke<PolyInspect>("poly_inspect", { dir, model }),
+  polyCustomSetup: (dir: string, model: string) => invoke<void>("poly_custom_setup", { dir, model }),
+  kvDiskInfo: () => invoke<KvDiskInfo>("kv_disk_info"),
+  kvDiskClear: () => invoke<number>("kv_disk_clear"),
+  codeDefs: (name: string) => invoke<CodeLoc[]>("code_defs", { name }),
+  codeRefs: (name: string) => invoke<CodeLoc[]>("code_refs", { name }),
+  agentRuns: () => invoke<AgentRun[]>("agent_runs"),
+  agentRunOutput: (id: string, max?: number) => invoke<string>("agent_run_output", { id, max }),
+  agentRunStop: (id: string) => invoke<void>("agent_run_stop", { id }),
+  termOpen: (cwd?: string) => invoke<{ id: string; shell: string; cwd: string }>("term_open", { cwd }),
+  termWrite: (id: string, line: string) => invoke<void>("term_write", { id, line }),
+  termKill: (id: string) => invoke<void>("term_kill", { id }),
   runtimeCancel: () => invoke<void>("runtime_cancel"),
   /** frosted-glass window: let Windows blur the desktop behind the app; true when it is active */
   /** "own" (the app's tint), "system" (Windows' backdrop) or "none" */
@@ -678,6 +722,47 @@ export const onRuntimeProgress = (cb: (e: RuntimeProgress) => void) => listen<Ru
 export const onEvent = (name: string, cb: () => void) => listen(name, () => cb());
 export const onBgTask = (cb: (e: { chat_id: string; id: string; state: "running" | "done" }) => void) =>
   listen<{ chat_id: string; id: string; state: "running" | "done" }>("bg-task", (e) => cb(e.payload));
+
+/** The prompt cache on disk: where, which drive, whether it is on for the loaded model and why, and what it costs. */
+export interface KvDiskInfo {
+  mode: string;
+  dir: string;
+  drive: "ssd" | "hdd" | "unknown";
+  drive_name: string;
+  decision: { on: boolean; reason: string };
+  used_bytes: number;
+  written_bytes: number;
+  max_gb: number;
+  prefill_tok_s: number | null;
+  disk_tok_s: number | null;
+}
+
+/** A place in the workspace the code map found: a definition, or a use of a name. */
+export interface CodeLoc {
+  path: string;
+  rel: string;
+  /** 1-based */
+  line: number;
+  /** function, method, class… or "reference" */
+  kind: string;
+  name: string;
+  text: string;
+  parent: string | null;
+}
+
+/** A shell command the agent is running or ran lately, in any chat (foreground: it waits; background: it keeps going). */
+export interface AgentRun {
+  id: string;
+  chat_id: string;
+  command: string;
+  kind: "foreground" | "background";
+  running: boolean;
+  exit_code: number | null;
+  stopped: boolean;
+  started_ms: number;
+  secs: number;
+}
+export const onAgentRun = (cb: () => void) => listen("agent-run", () => cb());
 
 /** A background command the model started (run_shell with background=true). */
 export interface BgTask { id: string; command: string; running: boolean; exit_code: number | null; stopped: boolean; started_ms: number; secs: number; delivered: boolean }

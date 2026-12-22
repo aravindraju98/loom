@@ -90,7 +90,7 @@ export function EvalsView() {
           const st = live.value[s.id];
           const r = typeof st === "object" ? st : null;
           return (
-            <li key={s.id} title={s.prompt}>
+            <li key={s.id} title={s.prompt} class={s.available === false ? "muted" : undefined}>
               <span class={`dot ${st === "running" ? "loading" : r ? (r.passed ? "ready" : "error") : ""}`} />
               <span class="grow eval-main">
                 <span class="ellipsis">{s.name}</span>
@@ -104,7 +104,9 @@ export function EvalsView() {
                   </span>
                 )}
               </span>
-              <span class="hint">{st === "running" ? "running…" : r ? (r.passed ? "pass" : "fail") : ""}</span>
+              <span class="hint">
+                {st === "running" ? "running…" : r ? (r.passed ? "pass" : "fail") : s.available === false ? `skipped: needs ${s.needs?.join(" and ")}` : s.needs?.length ? `runs ${s.needs.join(", ")}` : ""}
+              </span>
             </li>
           );
         })}

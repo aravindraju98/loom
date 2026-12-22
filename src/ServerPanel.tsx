@@ -1,7 +1,9 @@
-import { useState } from "preact/hooks";
+import { useEffect, useState } from "preact/hooks";
+import { open as pickFolder } from "@tauri-apps/plugin-dialog";
 import { api } from "./api";
-import type { Provider, Settings } from "./api";
-import { changedFields, engine, loadError, loadModel, saveSettings, settings, unloadModel } from "./state";
+import type { KvDiskInfo, Provider, Settings } from "./api";
+import { fmtBytes } from "./api";
+import { changedFields, engine, errText, loadError, loadModel, saveSettings, settings, toast, unloadModel } from "./state";
 
 const copy = (t: string) => void navigator.clipboard.writeText(t);
 
@@ -102,11 +104,97 @@ export function ServerPanel() {
         <input placeholder="--n-cpu-moe 20 --threads 8" value={s.llama_extra_args} onInput={(e) => set("llama_extra_args", txt(e))} />
       </label>
       <div class="hint">PolyStrata models use their own profile for context and offload; only host, port and API key apply to them.</div>
+
+      <KvDiskSection s={s} set={set} savedKey={JSON.stringify([orig.kv_disk, orig.kv_disk_dir, orig.kv_disk_max_gb])} />
+
       <div class="row">
         <button class="primary" onClick={() => void save()}>Save</button>
         {saved && <span class="hint">Saved. Applies the next time a model is loaded.</span>}
       </div>
     </div>
+  );
+}
+
+/* ---------------- Prompt cache on disk ---------------- */
+
+/**
+ * Keep the engine's prompt cache on disk, in the open folder's .harness\kvcache, so a long chat isn't read again after a
+ * reload. Auto keeps it off on an SSD (write wear) and on for a hard disk when that is faster than reading the prompt
+ * again. It adds nothing to the context.
+ */
+function KvDiskSection({ s, set, savedKey }: { s: Settings; set: <K extends keyof Settings>(k: K, v: Settings[K]) => void; savedKey: string }) {
+  const [info, setInfo] = useState<KvDiskInfo | null>(null);
+  const [busy, setBusy] = useState(false);
+  const load = () => void api.kvDiskInfo().then(setInfo).catch(() => setInfo(null));
+  // the info describes the saved settings (and the open folder): fetched again after a save
+  useEffect(load, [savedKey, s.workspace]);
+  const unsaved = savedKey !== JSON.stringify([s.kv_disk, s.kv_disk_dir, s.kv_disk_max_gb]);
+  const choose = async () => {
+    const picked = await pickFolder({ directory: true, multiple: false, title: "Folder for the prompt cache" }).catch(() => null);
+    if (typeof picked === "string") set("kv_disk_dir", picked);
+  };
+  const clear = async () => {
+    setBusy(true);
+    try {
+      const freed = await api.kvDiskClear();
+      toast(freed ? `Deleted the saved prompt cache (${fmtBytes(freed)}).` : "There was no saved prompt cache.", "info");
+      load();
+    } catch (e) {
+      toast(errText(e), "error");
+    }
+    setBusy(false);
+  };
+  const driveText = info ? (info.drive === "ssd" ? "an SSD" : info.drive === "hdd" ? "a hard disk" : "a drive of unknown kind") : "";
+  return (
+    <>
+      <div class="section-title">Prompt cache on disk</div>
+      <div class="hint">
+        Saves each long chat's prompt cache in the open folder (.harness\kvcache\slots), so when you open the chat again,
+        even after closing the app, the model goes on from it instead of reading the whole chat again. A chat is saved
+        after a reply once it has grown by about 4,000 tokens, and when the model is unloaded or the app closes. Deleting
+        a chat deletes its saved cache. It adds nothing to the model's context: it only uses disk space and disk writes.
+      </div>
+      <div class="grid2">
+        <label>Keep the cache on disk
+          <select value={s.kv_disk || "auto"} onChange={(e) => set("kv_disk", (e.target as HTMLSelectElement).value)}>
+            <option value="auto">Auto: off on an SSD, on for a hard disk when faster</option>
+            <option value="on">On{info?.drive === "ssd" ? " (not recommended on an SSD: write wear)" : ""}</option>
+            <option value="off">Off</option>
+          </select>
+        </label>
+        <label>Most it may use (GB)
+          <input type="number" min={1} max={2000} value={s.kv_disk_max_gb} onInput={(e) => set("kv_disk_max_gb", Math.max(1, Number((e.target as HTMLInputElement).value) || 1))} />
+        </label>
+      </div>
+      <label>Folder
+        <div class="row">
+          <input class="grow" placeholder="the open folder's .harness\kvcache (default)" value={s.kv_disk_dir} onInput={(e) => set("kv_disk_dir", (e.target as HTMLInputElement).value)} />
+          <button onClick={() => void choose()}>Choose…</button>
+          {s.kv_disk_dir && <button onClick={() => set("kv_disk_dir", "")}>Default</button>}
+        </div>
+      </label>
+      {info && (
+        <div class={`kv-status ${info.decision.on ? "on" : ""}`} role="status">
+          <div>
+            <b>{info.decision.on ? "On" : "Off"}</b>
+            {unsaved ? " (for the saved settings: save to apply your changes)" : ""} · {info.dir} is on {driveText}
+            {info.drive_name ? ` (${info.drive_name})` : ""}.
+          </div>
+          <div class="hint small">{info.decision.reason}</div>
+          <div class="hint small">
+            It follows the folder open when a model loads; open another folder and reload the model to use that folder's cache.
+            Each file is for one chat and one model with its settings. It is kept out of git and out of the agent's file searches.
+          </div>
+          <div class="row small">
+            <span class="hint grow">
+              Using {fmtBytes(info.used_bytes)} of {info.max_gb} GB · written so far: at least {fmtBytes(info.written_bytes)}
+              {info.prefill_tok_s ? ` · this model reads prompts at about ${Math.round(info.prefill_tok_s)} tokens/s` : ""}
+            </span>
+            <button class="sm" disabled={busy || !info.used_bytes} onClick={() => void clear()} title="Delete the saved cache (unload the model first)">Clear cache</button>
+          </div>
+        </div>
+      )}
+    </>
   );
 }
 

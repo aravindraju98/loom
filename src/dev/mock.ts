@@ -13,6 +13,10 @@ const now = Date.now();
 const settings: Settings = {
   model_dirs: ["D:\\models"],
   polystrata_dir: "",
+  polystrata_data_dir: "",
+  kv_disk: "auto",
+  kv_disk_dir: "",
+  kv_disk_max_gb: 20,
   llama_server: "C:\\llama.cpp\\llama-server.exe",
   workspace: WS,
   ctx: 16384,
@@ -355,6 +359,21 @@ export function installMock() {
         case "llama_builds": return [{ tag: "b11370", variant: "your own", dir: "C:\\llama.cpp", server: "C:\\llama.cpp\\llama-server.exe", managed: false, active: true }];
         case "llama_version": return "version: 0.5.0-dev (build 11370, commit bed0a8566)";
         case "polystrata_latest": return { tag: "v0.2.20-poly.10", published: "", url: "https://github.com/simplexai-labs/PolyStrata/releases" };
+        case "poly_inspect": return { supported: true, verdict: "Strata: Qwen4-35B-A3B (architecture 'qwen4exp'): PolyStrata runs it on the strata-poly engine; install it with --family qwen4 or --custom-gguf <file>", details: "routed experts 33.02B 5.17 bits/w", target: "E:\\Models\\x.gguf" };
+        case "poly_custom_setup": return null;
+        case "term_open": return { id: "t1", shell: "PowerShell", cwd: "C:\\Users\\you\\project" };
+        case "term_write": case "term_kill": return null;
+        case "kv_disk_info": return { mode: "auto", dir: "C:\\Users\\you\\AppData\\Roaming\\harness\\kvcache\\slots", drive: "ssd", drive_name: "Samsung SSD 870 EVO 500GB", decision: { on: false, reason: "Off by default: the folder is on an SSD, and saving the cache there spends its write endurance. Not recommended, but you can turn it on." }, used_bytes: 0, written_bytes: 0, max_gb: 20, prefill_tok_s: 512, disk_tok_s: null };
+        case "kv_disk_clear": return 0;
+        case "code_defs": return a.name === "formatBytes" ? [{ path: `${WS}\\src\\utils\\format.ts`, rel: "src/utils/format.ts", line: 1, kind: "function", name: "formatBytes", text: "export function formatBytes(n: number): string", parent: null }] : [];
+        case "code_refs": return a.name === "formatBytes" ? [{ path: `${WS}\\src\\utils\\format.test.ts`, rel: "src/utils/format.test.ts", line: 4, kind: "reference", name: "formatBytes", text: 'expect(formatBytes(1048576)).toBe("1.0 MB");', parent: null }] : [];
+        case "agent_runs": return [
+          { id: "fg-1", chat_id: "c1", command: "npm test", kind: "foreground", running: true, exit_code: null, stopped: false, started_ms: Date.now() - 42000, secs: 42 },
+          { id: "bg-1", chat_id: "c1", command: "npm run dev", kind: "background", running: true, exit_code: null, stopped: false, started_ms: Date.now() - 300000, secs: 300 },
+          { id: "fg-0", chat_id: "c1", command: "git status", kind: "foreground", running: false, exit_code: 0, stopped: false, started_ms: Date.now() - 900000, secs: 1 },
+        ];
+        case "agent_run_output": return "> vite\n  ready in 312 ms\n  Local: http://localhost:1420/\n";
+        case "agent_run_stop": return null;
         case "polystrata_installs": return [{ dir: "C:\\Tools\\PolyStrata", version: null, git: false, profiles: 3 }, { dir: "C:\\Tools\\PolyStrata-new", version: "v0.2.20-poly.9", git: true, profiles: 1 }];
         case "poly_catalog": return { summary: "", contexts: [8192, 32768, 65536, 131072, 262144], context_note: "longer contexts need more VRAM (fewer experts fit on the GPU)",
           this_pc: { ram_gb: 31.9, gpus: [{ name: "Example GPU", vram_gb: 15.9, vendor: "amd" }] },

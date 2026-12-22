@@ -1,9 +1,10 @@
 import { signal } from "@preact/signals";
+import { open as pickFolder } from "@tauri-apps/plugin-dialog";
 import { useEffect, useState } from "preact/hooks";
 import { api, fmtBytes, onRuntimeProgress } from "./api";
 import type { LlamaBuild, LlamaRelease, PolyInstall, PolyRelease, RuntimeProgress } from "./api";
 import { Icon } from "./icons";
-import { errText, refreshModels, refreshSettings, toast } from "./state";
+import { errText, refreshModels, refreshSettings, saveSettings, settings, toast } from "./state";
 import { confirmDialog } from "./ui/Confirm";
 
 /* kept outside the component so a download keeps reporting while the panel is closed */
@@ -191,6 +192,36 @@ function PolySection() {
       /* reported by the progress event */
     }
   };
+  const install = async () => {
+    if (!rel) return;
+    const picked = await pickFolder({ directory: true, multiple: false, title: "Folder to install PolyStrata into (a new PolyStrata folder is made inside it)" }).catch(() => null);
+    if (typeof picked !== "string") return;
+    const dir = `${picked.replace(/[\\/]+$/, "")}\\PolyStrata`;
+    const ok = await confirmDialog({
+      title: `Install PolyStrata ${rel.tag}`,
+      body: `PolyStrata is cloned from GitHub into ${dir}, then its own setup builds the Python environment and downloads the engine (a few GB, several minutes). Needs git. No model is downloaded: add one afterwards from Settings → Download.`,
+      confirm: "Install",
+    });
+    if (!ok) return;
+    polyLog.value = [];
+    try {
+      await api.polystrataInstall(dir, rel.tag);
+      await refreshSettings();
+      await refreshLocal();
+    } catch {
+      /* reported by the progress event */
+    }
+  };
+  const dataDir = settings.value?.polystrata_data_dir ?? "";
+  const pickData = async () => {
+    const picked = await pickFolder({ directory: true, multiple: false, title: "Folder for PolyStrata's model files (70-120 GB per model)" }).catch(() => null);
+    if (typeof picked !== "string") return;
+    // PolyStrata accepts a new data folder only when its name starts with "PolyStrata"
+    const base = picked.replace(/[\\/]+$/, "");
+    const leaf = base.split(/[\\/]/).pop() ?? "";
+    const dir = /^polystrata/i.test(leaf) ? base : `${base}\\PolyStrata-data`;
+    if (await saveSettings({ polystrata_data_dir: dir })) toast(`PolyStrata models will be saved in ${dir}`, "success");
+  };
   return (
     <section class="rt-card">
       <div class="rt-head">
@@ -198,7 +229,12 @@ function PolySection() {
         <span class="hint grow">Runs big mixture-of-experts models with experts in RAM.</span>
         {rel && <a class="hint" href={rel.url} target="_blank" rel="noreferrer">latest: {rel.tag}</a>}
       </div>
-      {installs.value.length === 0 && <div class="hint">No PolyStrata folder is set (Settings → Agent).</div>}
+      {installs.value.length === 0 && (
+        <div class="rt-line">
+          <span class="hint grow">No PolyStrata folder is set. Install it here, or add an existing folder in Settings → Agent.</span>
+          <button class="primary sm" disabled={!rel || busy(p)} onClick={() => void install()}>Install PolyStrata</button>
+        </div>
+      )}
       {installs.value.map((i) => {
         const current = !!rel && i.version === rel.tag;
         return (
@@ -219,6 +255,13 @@ function PolySection() {
           </div>
         );
       })}
+      <div class="rt-line">
+        <span class="grow ellipsis" title={dataDir}>
+          Models are saved in <b>{dataDir || "PolyStrata's default (next to its folder)"}</b>
+        </span>
+        <button class="sm" disabled={busy(p)} onClick={() => void pickData()}>Change…</button>
+        {dataDir && <button class="sm" disabled={busy(p)} onClick={() => void saveSettings({ polystrata_data_dir: "" })}>Default</button>}
+      </div>
       <Progress p={p} />
       {polyLog.value.length > 0 && <pre class="log rt-log">{polyLog.value.slice(-60).join("\n")}</pre>}
     </section>

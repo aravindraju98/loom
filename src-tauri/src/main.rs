@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod agent;
+mod agentruns;
 mod batch;
 mod bgtasks;
 mod browser;
@@ -13,6 +14,7 @@ mod frames;
 mod fsx;
 mod gguf;
 mod hf;
+mod kvdisk;
 mod log;
 mod mcp;
 mod models;
@@ -26,8 +28,10 @@ mod sandbox;
 mod shellview;
 mod shots;
 mod skills;
+mod slotcache;
 mod store;
 mod sysmem;
+mod term;
 mod textfile;
 mod themes;
 mod toolparse;
@@ -80,6 +84,19 @@ fn main() {
             runtimes::polystrata_latest,
             runtimes::polystrata_installs,
             runtimes::polystrata_update,
+            runtimes::polystrata_install,
+            runtimes::poly_inspect,
+            runtimes::poly_custom_setup,
+            kvdisk::kv_disk_info,
+            kvdisk::kv_disk_clear,
+            codemap::code_defs,
+            codemap::code_refs,
+            agentruns::agent_runs,
+            agentruns::agent_run_output,
+            agentruns::agent_run_stop,
+            term::term_open,
+            term::term_write,
+            term::term_kill,
             runtimes::runtime_cancel,
             polystore::poly_catalog,
             polystore::poly_install_plan,
@@ -142,6 +159,9 @@ fn main() {
         .setup(|app| {
             log::init(app.handle().clone());
             bgtasks::init(app.handle().clone());
+            // chats kept in the app's data folder move into the .harness folder of the project they were about
+            std::thread::spawn(store::place_chats);
+            agentruns::init(app.handle().clone());
             log::info("app", &format!("Harness {} started", env!("CARGO_PKG_VERSION")));
             // panics in background tasks would otherwise vanish in a windowed release build
             let prev = std::panic::take_hook();
@@ -167,6 +187,8 @@ fn main() {
 
     app.run(|handle, event| {
         if let RunEvent::Exit = event {
+            // the chat the engine holds is saved when due before the engine ends (bounded: closing never hangs long)
+            tauri::async_runtime::block_on(slotcache::flush(std::time::Duration::from_secs(30)));
             handle.state::<engine::Engine>().kill_blocking();
             handle.state::<Arc<mcp::Mcp>>().kill_blocking();
         }

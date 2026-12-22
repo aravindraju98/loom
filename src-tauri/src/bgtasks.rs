@@ -248,6 +248,16 @@ pub fn mark_delivered(id: &str) {
     }
 }
 
+/// Every task of every chat with the chat it belongs to (the Agent runs view).
+pub fn all_info() -> Vec<(String, TaskInfo)> {
+    TASKS.lk().iter().map(|t| (t.chat.clone(), t.info())).collect()
+}
+
+/// The end of a task's output so far, without the status text `task_output` adds for the model.
+pub fn raw_tail(id: &str, max: usize) -> Option<String> {
+    find(id).map(|t| t.tail(max))
+}
+
 /// The tasks of a chat, oldest first.
 #[tauri::command]
 pub fn bg_list(chat_id: String) -> Vec<TaskInfo> {
@@ -277,7 +287,9 @@ mod tests {
         let r = start(&ws, &chat, "Write-Output 'hello from bg'; exit 3", &Default::default()).unwrap();
         assert!(r.contains("bg-"), "{r}");
         let id = bg_list(chat.clone())[0].id.clone();
-        for _ in 0..200 {
+        // a cold PowerShell on a busy CI runner (other tests start python, node and shells at the same time) can take
+        // well over 20 s to start: wait up to two minutes, returning as soon as it has ended
+        for _ in 0..1200 {
             if !bg_list(chat.clone())[0].running {
                 break;
             }
@@ -301,7 +313,7 @@ mod tests {
         let id = bg_list(chat.clone())[0].id.clone();
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         assert!(stop(&id).unwrap().starts_with("Stopping"));
-        for _ in 0..100 {
+        for _ in 0..600 {
             if !bg_list(chat.clone())[0].running {
                 break;
             }

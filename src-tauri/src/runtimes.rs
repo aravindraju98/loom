@@ -412,6 +412,9 @@ pub async fn polystrata_installs() -> Vec<PolyInstall> {
     let s = store::load_settings();
     let mut out = vec![];
     for root in models::polystrata_roots(&s.polystrata_dir) {
+        if !root.is_dir() {
+            continue; // deleted or on a drive that is not there: the panel offers a fresh install
+        }
         let is_git = root.join(".git").exists();
         let version = if is_git { git(&root, &["describe", "--tags"]).await.ok() } else { None };
         let profiles = std::fs::read_dir(root.join("terminal"))
@@ -461,9 +464,26 @@ async fn poly_update(app: &AppHandle, cancel: &AtomicBool, eng: &engine::Engine,
     git(dir, &["fetch", "--depth", "1", "origin", &format!("refs/tags/{tag}:refs/tags/{tag}")]).await?;
     git(dir, &["-c", "advice.detachedHead=false", "checkout", "-q", tag]).await?;
     say("Running PolyStrata's updater (engine, packages, model configs)".into());
+    run_poly_updater(app, cancel, dir).await?;
+    crate::log::info("runtimes", &format!("PolyStrata at {} updated to {tag}", dir.display()));
+    Ok(())
+}
+
+/// Run `START-HERE.bat --update --yes` in a PolyStrata folder (engine, Python packages, model configs; no model is
+/// downloaded and no question is asked).
+async fn run_poly_updater(app: &AppHandle, cancel: &AtomicBool, dir: &Path) -> Result<(), String> {
+    run_poly_setup(app, cancel, dir, &["--update".into(), "--yes".into()]).await
+}
+
+/// Run PolyStrata's `START-HERE.bat` with `args` in its folder, streaming its output to the progress event.
+async fn run_poly_setup(app: &AppHandle, cancel: &AtomicBool, dir: &Path, args: &[String]) -> Result<(), String> {
+    let say = |m: String| progress(app, "polystrata", "running", json!({"msg": m}));
     let bat = dir.join("START-HERE.bat");
     let mut c = tokio::process::Command::new("cmd");
-    c.arg("/c").arg(&bat).args(["--update", "--yes"]).current_dir(dir).env("STRATA_UPDATE_PULLED", "1").env("PYTHONUTF8", "1");
+    c.arg("/c").arg(&bat).args(args).current_dir(dir).env("PYTHONUTF8", "1");
+    if args.iter().any(|a| a == "--update") {
+        c.env("STRATA_UPDATE_PULLED", "1");
+    }
     c.stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null()).kill_on_drop(true);
     crate::platform::background(&mut c);
     let mut child = c.spawn().map_err(|e| format!("cannot run {}: {e}", bat.display()))?;
@@ -471,14 +491,28 @@ async fn poly_update(app: &AppHandle, cancel: &AtomicBool, eng: &engine::Engine,
     let mut lines = BufReader::new(out).lines();
     let mut errs = BufReader::new(err).lines();
     let mut tail: Vec<String> = vec![];
+    // START-HERE.bat pauses and then exits 0 after a crash, so the exit code alone cannot tell success: the
+    // Python traceback it printed can
+    let mut crashed = false;
     loop {
         tokio::select! {
-            l = lines.next_line() => match l { Ok(Some(l)) => { say(l.clone()); tail.push(l); } _ => break },
-            l = errs.next_line() => if let Ok(Some(l)) = l { say(l.clone()); tail.push(l); },
+            l = lines.next_line() => match l {
+                Ok(Some(l)) => {
+                    crashed |= l.contains("Traceback (most recent call last)");
+                    say(l.clone());
+                    tail.push(l);
+                }
+                _ => break,
+            },
+            l = errs.next_line() => if let Ok(Some(l)) = l {
+                crashed |= l.contains("Traceback (most recent call last)");
+                say(l.clone());
+                tail.push(l);
+            },
         }
         if cancel.load(Ordering::SeqCst) {
             let _ = child.kill().await;
-            return Err("cancelled; run the update again to finish it".into());
+            return Err("cancelled; run it again to finish".into());
         }
         if tail.len() > 40 {
             tail.remove(0);
@@ -487,10 +521,186 @@ async fn poly_update(app: &AppHandle, cancel: &AtomicBool, eng: &engine::Engine,
     let st = child.wait().await.map_err(|e| e.to_string())?;
     // profiles may have changed: rescan so loads use the new ones
     let _ = models::models_scan().await;
+    if crashed {
+        let why = tail.iter().rev().find(|l| !l.trim().is_empty() && !l.trim_start().starts_with('^')).cloned().unwrap_or_default();
+        let hint = if why.contains("Access is denied") || why.contains("PermissionError") {
+            ". Something has that folder open (a file watcher, an antivirus scan or an editor): install PolyStrata outside your project folders, or close what watches it, then run this again"
+        } else {
+            ""
+        };
+        return Err(format!("PolyStrata's setup crashed: {}{hint}", why.trim()));
+    }
     if !st.success() {
         return Err(format!("PolyStrata's updater stopped (exit {}): {}", st.code().unwrap_or(-1), tail.last().cloned().unwrap_or_default()));
     }
-    crate::log::info("runtimes", &format!("PolyStrata at {} updated to {tag}", dir.display()));
+    Ok(())
+}
+
+/// Install PolyStrata from nothing: clone the release tag into `dir` (absent or empty), add it to the PolyStrata
+/// folders in Settings, and run PolyStrata's own updater, which sets up its Python environment and engine.
+/// No model is downloaded: add one afterwards from Settings → Download.
+#[tauri::command]
+pub async fn polystrata_install(app: AppHandle, rt: State<'_, Runtimes>, dir: String, tag: String) -> Result<(), String> {
+    let _busy = claim(&rt, "PolyStrata")?;
+    let res = poly_install(&app, &rt.cancel, Path::new(&dir), &tag).await;
+    match &res {
+        Ok(()) => progress(&app, "polystrata", "done", json!({"msg": format!("PolyStrata {tag} is installed in {dir}")})),
+        Err(e) => progress(&app, "polystrata", "error", json!({"msg": e})),
+    }
+    res
+}
+
+async fn poly_install(app: &AppHandle, cancel: &AtomicBool, dir: &Path, tag: &str) -> Result<(), String> {
+    if !tag.starts_with('v') || !tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') {
+        return Err("bad release name".into());
+    }
+    if !cfg!(windows) {
+        return Err("installing PolyStrata from here is Windows-only for now; on Linux and Mac use its setup.sh".into());
+    }
+    let empty = match std::fs::read_dir(dir) {
+        Ok(mut d) => d.next().is_none(),
+        Err(_) => true,
+    };
+    if !empty {
+        return Err(format!("{} is not empty: pick an empty or new folder", dir.display()));
+    }
+    let say = |m: String| progress(app, "polystrata", "running", json!({"msg": m}));
+    say(format!("Cloning PolyStrata {tag} into {}", dir.display()));
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    let mut c = tokio::process::Command::new("git");
+    c.args(["-c", "advice.detachedHead=false", "clone", "--depth", "1", "--branch", tag, &format!("https://github.com/{POLY_REPO}.git")])
+        .arg(dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    crate::platform::background(&mut c);
+    let o = c.output().await.map_err(|e| format!("git is needed to install PolyStrata: {e}"))?;
+    if !o.status.success() {
+        return Err(format!("git clone failed: {}", String::from_utf8_lossy(&o.stderr).trim()));
+    }
+    // register the folder before the long step, so a half-finished install shows up in Runtimes and can be updated
+    let mut s = store::load_settings();
+    let mut roots = models::polystrata_roots(&s.polystrata_dir);
+    roots.retain(|r| r.is_dir()); // folders that were deleted would otherwise stay first in line
+    if !roots.iter().any(|r| same_path(&r.to_string_lossy(), dir)) {
+        roots.push(dir.to_path_buf());
+    }
+    s.polystrata_dir = roots.iter().map(|r| r.to_string_lossy().into_owned()).collect::<Vec<_>>().join(";");
+    store::save_settings(&s)?;
+    if cancel.load(Ordering::SeqCst) {
+        return Err("cancelled; use Update on this folder to finish the setup".into());
+    }
+    say("Setting up PolyStrata's Python environment and engine (a few minutes)".into());
+    run_poly_updater(app, cancel, dir).await?;
+    crate::log::info("runtimes", &format!("PolyStrata {tag} installed at {}", dir.display()));
+    Ok(())
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct PolyInspect {
+    /// PolyStrata's engine can run this GGUF (its setup can install it with --custom-gguf)
+    pub supported: bool,
+    /// PolyStrata's one-sentence answer
+    pub verdict: String,
+    /// the header report: where the bytes of the file are
+    pub details: String,
+    /// what is handed to PolyStrata: the file, or the folder of its shards
+    pub target: String,
+}
+
+/// PolyStrata's inspector ends with one sentence. It names `--custom-gguf` or `--family` only when its engine can
+/// run the file, so that is what "supported" means here.
+fn inspect_verdict(out: &str) -> (String, bool) {
+    let verdict = out.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
+    let supported = verdict.contains("--custom-gguf") || verdict.contains("--family");
+    (verdict, supported)
+}
+
+/// What to give PolyStrata's `--custom-gguf` for a model: the file, or the folder of its shards (PolyStrata reads
+/// only the one file it is given, and a model in several parts needs all of them).
+fn custom_target(model: &str) -> Result<PathBuf, String> {
+    let p = PathBuf::from(model);
+    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_lowercase();
+    if !p.is_file() || !name.ends_with(".gguf") {
+        return Err("that is not a .gguf file".into());
+    }
+    if name.contains("-of-") {
+        return p.parent().map(Path::to_path_buf).ok_or_else(|| "no folder".to_string());
+    }
+    Ok(p)
+}
+
+fn checked_poly_dir(dir: &str) -> Result<PathBuf, String> {
+    let s = store::load_settings();
+    models::polystrata_roots(&s.polystrata_dir)
+        .into_iter()
+        .find(|r| same_path(&r.to_string_lossy(), Path::new(dir)))
+        .ok_or_else(|| "that folder is not one of the PolyStrata folders in Settings".to_string())
+}
+
+/// Ask PolyStrata whether it can run this GGUF (`tools/strata_inspect.py`: header only, nothing is installed).
+#[tauri::command]
+pub async fn poly_inspect(dir: String, model: String) -> Result<PolyInspect, String> {
+    let root = checked_poly_dir(&dir)?;
+    let target = custom_target(&model)?;
+    let term = crate::polystore::terminal_dir(&root).ok_or("this PolyStrata has no tools/strata_inspect.py: update it in Settings → Runtimes")?;
+    let script = term.join("tools").join("strata_inspect.py");
+    if !script.is_file() {
+        return Err("this PolyStrata version cannot inspect a GGUF: update it in Settings → Runtimes".into());
+    }
+    let mut c = tokio::process::Command::new(crate::polystore::python_for(&term));
+    c.arg("-I").arg(&script).arg(&target).current_dir(&term).env("PYTHONUTF8", "1");
+    c.stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null()).kill_on_drop(true);
+    crate::platform::background(&mut c);
+    let o = tokio::time::timeout(Duration::from_secs(120), c.output())
+        .await
+        .map_err(|_| "PolyStrata took too long to read the file".to_string())?
+        .map_err(|e| format!("could not run PolyStrata's inspector: {e}"))?;
+    let out = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    if out.is_empty() {
+        let e = String::from_utf8_lossy(&o.stderr);
+        return Err(format!(
+            "PolyStrata's inspector said nothing{}",
+            if e.trim().is_empty() { String::new() } else { format!(": {}", e.trim().lines().last().unwrap_or("")) }
+        ));
+    }
+    let (verdict, supported) = inspect_verdict(&out);
+    let details: String = out.chars().take(6000).collect();
+    Ok(PolyInspect { supported, verdict, details, target: target.to_string_lossy().into_owned() })
+}
+
+/// Set a GGUF you already have up for PolyStrata (its `--custom-gguf`: matches the family and size, builds the
+/// expert profile and the launch config, downloads only what the model needs beside the file). The model is not started.
+#[tauri::command]
+pub async fn poly_custom_setup(app: AppHandle, rt: State<'_, Runtimes>, eng: State<'_, engine::Engine>, dir: String, model: String) -> Result<(), String> {
+    let _busy = claim(&rt, "PolyStrata")?;
+    let res = poly_custom(&app, &rt.cancel, &eng, &dir, &model).await;
+    match &res {
+        Ok(()) => progress(&app, "polystrata", "done", json!({"msg": "The model is set up for PolyStrata"})),
+        Err(e) => progress(&app, "polystrata", "error", json!({"msg": e})),
+    }
+    res
+}
+
+async fn poly_custom(app: &AppHandle, cancel: &AtomicBool, eng: &engine::Engine, dir: &str, model: &str) -> Result<(), String> {
+    let root = checked_poly_dir(dir)?;
+    let target = custom_target(model)?;
+    // setup may replace the engine files the loaded model runs on
+    if eng.status().await.engine == "polystrata" {
+        progress(app, "polystrata", "running", json!({"msg": "Stopping the PolyStrata model that is loaded"}));
+        eng.stop(Some(app)).await;
+    }
+    let mut args = vec!["--custom-gguf".to_string(), target.to_string_lossy().into_owned(), "--yes".into(), "--no-start".into()];
+    let data = store::load_settings().polystrata_data_dir;
+    if !data.trim().is_empty() {
+        args.extend(["--data-dir".into(), data.trim().to_string()]);
+    }
+    progress(app, "polystrata", "running", json!({"msg": format!("Setting up {} for PolyStrata", target.display())}));
+    run_poly_setup(app, cancel, &root, &args).await?;
+    crate::log::info("runtimes", &format!("{} set up for PolyStrata", target.display()));
     Ok(())
 }
 
@@ -522,5 +732,31 @@ mod tests {
         assert_eq!(recommend("AMD Radeon RX 9070", &l), "vulkan");
         assert_eq!(recommend("NVIDIA GeForce RTX 4090", &l), "cuda-13.5");
         assert_eq!(recommend("", &l), "cpu");
+    }
+
+    #[test]
+    fn inspector_verdict_decides_support() {
+        let ok = "=== x ===\ntotal 38 GB\n\nStrata: Qwen4-35B-A3B (architecture 'qwen4exp'): PolyStrata runs it on the strata-poly engine; install it with --family qwen4 or --custom-gguf <file>\n";
+        assert!(inspect_verdict(ok).1);
+        let no = "=== x ===\nPolyStrata does not run the 'llama' architecture\n";
+        assert!(!inspect_verdict(no).1);
+        assert_eq!(inspect_verdict("").0, "");
+    }
+
+    #[test]
+    fn custom_target_is_the_file_or_the_folder_of_shards() {
+        let d = std::env::temp_dir().join(format!("harness-custom-target-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let single = d.join("Model-Q4_K_M.gguf");
+        let shard = d.join("Big-Q4_K_M-00001-of-00002.gguf");
+        let other = d.join("notes.txt");
+        for f in [&single, &shard, &other] {
+            std::fs::write(f, b"x").unwrap();
+        }
+        assert_eq!(custom_target(&single.to_string_lossy()).unwrap(), single);
+        assert_eq!(custom_target(&shard.to_string_lossy()).unwrap(), d);
+        assert!(custom_target(&other.to_string_lossy()).is_err());
+        assert!(custom_target(&d.join("missing.gguf").to_string_lossy()).is_err());
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
