@@ -25,6 +25,12 @@ pub struct Runtimes {
     cancel: Arc<AtomicBool>,
 }
 
+impl Runtimes {
+    pub(crate) fn cancel(&self) -> &AtomicBool {
+        &self.cancel
+    }
+}
+
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct LlamaAsset {
     /// "vulkan", "cpu", "cuda-13.5", "rocm-10.0", "sycl"…
@@ -216,7 +222,7 @@ fn find_server(dir: &Path) -> Option<PathBuf> {
     std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path().join("llama-server.exe")).find(|p| p.is_file())
 }
 
-fn progress(app: &AppHandle, job: &str, state: &str, extra: Value) {
+pub(crate) fn progress(app: &AppHandle, job: &str, state: &str, extra: Value) {
     let mut p = json!({"job": job, "state": state});
     if let (Some(o), Some(e)) = (p.as_object_mut(), extra.as_object()) {
         o.extend(e.clone());
@@ -224,13 +230,13 @@ fn progress(app: &AppHandle, job: &str, state: &str, extra: Value) {
     let _ = app.emit("runtime-progress", p);
 }
 
-struct Busy<'a>(&'a Runtimes);
+pub(crate) struct Busy<'a>(&'a Runtimes);
 impl Drop for Busy<'_> {
     fn drop(&mut self) {
         *self.0.busy.lk() = None;
     }
 }
-fn claim<'a>(rt: &'a Runtimes, job: &str) -> Result<Busy<'a>, String> {
+pub(crate) fn claim<'a>(rt: &'a Runtimes, job: &str) -> Result<Busy<'a>, String> {
     let mut b = rt.busy.lk();
     if let Some(j) = b.as_ref() {
         return Err(format!("already updating {j}"));
@@ -241,7 +247,7 @@ fn claim<'a>(rt: &'a Runtimes, job: &str) -> Result<Busy<'a>, String> {
 }
 
 /// Download one archive into `dest`, hashing as it goes; fails unless the SHA-256 matches the published one.
-async fn download(app: &AppHandle, a: &LlamaAsset, dest: &Path, base: u64, total: u64, cancel: &AtomicBool) -> Result<(), String> {
+pub(crate) async fn download(app: &AppHandle, a: &LlamaAsset, dest: &Path, base: u64, total: u64, cancel: &AtomicBool, job: &str) -> Result<(), String> {
     if a.digest.len() != 64 {
         return Err(format!("{} has no published checksum; not installing it", a.name));
     }
@@ -262,7 +268,7 @@ async fn download(app: &AppHandle, a: &LlamaAsset, dest: &Path, base: u64, total
         done += chunk.len() as u64;
         if last.elapsed() > Duration::from_millis(250) {
             last = Instant::now();
-            progress(app, "llama", "downloading", json!({"done": base + done, "total": total, "msg": format!("Downloading {}", a.name)}));
+            progress(app, job, "downloading", json!({"done": base + done, "total": total, "msg": format!("Downloading {}", a.name)}));
         }
     }
     out.flush().await.map_err(|e| e.to_string())?;
@@ -340,7 +346,7 @@ async fn install(app: &AppHandle, cancel: &AtomicBool, tag: &str, variant: &str,
         let mut base = 0;
         for part in std::iter::once(&a).chain(a.extra.as_deref()) {
             let zip = tmp.join(&part.name);
-            download(app, part, &zip, base, total, cancel).await?;
+            download(app, part, &zip, base, total, cancel, "llama").await?;
             base += part.size;
             progress(app, "llama", "unpacking", json!({"done": base, "total": total, "msg": format!("Unpacking {}", part.name)}));
             unzip(&zip, &tmp.join("files")).await?;
@@ -633,12 +639,72 @@ fn custom_target(model: &str) -> Result<PathBuf, String> {
     Ok(p)
 }
 
-fn checked_poly_dir(dir: &str) -> Result<PathBuf, String> {
+pub(crate) fn checked_poly_dir(dir: &str) -> Result<PathBuf, String> {
     let s = store::load_settings();
     models::polystrata_roots(&s.polystrata_dir)
         .into_iter()
         .find(|r| same_path(&r.to_string_lossy(), Path::new(dir)))
         .ok_or_else(|| "that folder is not one of the PolyStrata folders in Settings".to_string())
+}
+
+/// Can the installed PolyStrata read pictures on the CPU? Its build file says (`"vision": "none"` in the ready-made AMD
+/// engine, which has no image reader), and the reader is a program of its own (`strata-vision`) beside the engine. Only the
+/// CPU reader is used: it takes no VRAM and works on any card; the GPU readers are not.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct PolyVision {
+    pub available: bool,
+    /// "hip" (AMD), "cuda" (NVIDIA), … as the engine's build file names it
+    pub backend: String,
+    /// in words, for the setup page
+    pub reason: String,
+}
+
+/// The pure part: from the engine's build file text and whether a reader program is beside it.
+pub fn vision_support(build_json: Option<&str>, reader_exe: bool) -> PolyVision {
+    let j: Value = build_json.and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok()).unwrap_or(Value::Null);
+    let backend = j["backend"].as_str().unwrap_or("").to_string();
+    let says = j["vision"].as_str().unwrap_or("");
+    let label = match backend.as_str() {
+        "hip" => "AMD",
+        "cuda" => "NVIDIA",
+        "metal" => "Apple",
+        "" => "this",
+        other => other,
+    };
+    if reader_exe || (!says.is_empty() && says != "none") {
+        return PolyVision {
+            available: true,
+            backend: backend.clone(),
+            reason: format!("The {label} engine has an image reader, which runs on the CPU (no VRAM)."),
+        };
+    }
+    PolyVision {
+        available: false,
+        reason: format!(
+            "The {label} engine of this PolyStrata has no image reader{}, so a model set up here answers in text only. Use the Add image input link on the model in the Models list: it builds a CPU reader from PolyStrata's source.",
+            if says == "none" { " (its build file says so)" } else { "" }
+        ),
+        backend,
+    }
+}
+
+/// Does the PolyStrata install in `dir` have an image reader? Setup asks the same thing and turns pictures off when it
+/// does not (on AMD, for now), so the setup page can say so before anyone picks "yes".
+#[tauri::command]
+pub fn poly_vision_support(dir: String) -> Result<PolyVision, String> {
+    let root = checked_poly_dir(&dir)?;
+    let term = crate::polystore::terminal_dir(&root).ok_or("this PolyStrata is not set up")?;
+    // the engine folder(s) next to setup.py: engine-poly (strata-poly) and engine (the older strata)
+    let mut build = None;
+    let mut reader = false;
+    for e in ["engine-poly", "engine"] {
+        let d = term.join(e);
+        if build.is_none() {
+            build = std::fs::read_to_string(d.join("BUILD.json")).ok();
+        }
+        reader |= ["strata-vision.exe", "strata-vision"].iter().any(|n| d.join(n).is_file());
+    }
+    Ok(vision_support(build.as_deref(), reader))
 }
 
 /// Ask PolyStrata whether it can run this GGUF (`tools/strata_inspect.py`: header only, nothing is installed).
@@ -675,9 +741,16 @@ pub async fn poly_inspect(dir: String, model: String) -> Result<PolyInspect, Str
 /// Set a GGUF you already have up for PolyStrata (its `--custom-gguf`: matches the family and size, builds the
 /// expert profile and the launch config, downloads only what the model needs beside the file). The model is not started.
 #[tauri::command]
-pub async fn poly_custom_setup(app: AppHandle, rt: State<'_, Runtimes>, eng: State<'_, engine::Engine>, dir: String, model: String) -> Result<(), String> {
+pub async fn poly_custom_setup(
+    app: AppHandle,
+    rt: State<'_, Runtimes>,
+    eng: State<'_, engine::Engine>,
+    dir: String,
+    model: String,
+    vision: Option<String>,
+) -> Result<(), String> {
     let _busy = claim(&rt, "PolyStrata")?;
-    let res = poly_custom(&app, &rt.cancel, &eng, &dir, &model).await;
+    let res = poly_custom(&app, &rt.cancel, &eng, &dir, &model, vision.as_deref()).await;
     match &res {
         Ok(()) => progress(&app, "polystrata", "done", json!({"msg": "The model is set up for PolyStrata"})),
         Err(e) => progress(&app, "polystrata", "error", json!({"msg": e})),
@@ -685,7 +758,7 @@ pub async fn poly_custom_setup(app: AppHandle, rt: State<'_, Runtimes>, eng: Sta
     res
 }
 
-async fn poly_custom(app: &AppHandle, cancel: &AtomicBool, eng: &engine::Engine, dir: &str, model: &str) -> Result<(), String> {
+async fn poly_custom(app: &AppHandle, cancel: &AtomicBool, eng: &engine::Engine, dir: &str, model: &str, vision: Option<&str>) -> Result<(), String> {
     let root = checked_poly_dir(dir)?;
     let target = custom_target(model)?;
     // setup may replace the engine files the loaded model runs on
@@ -694,6 +767,12 @@ async fn poly_custom(app: &AppHandle, cancel: &AtomicBool, eng: &engine::Engine,
         eng.stop(Some(app)).await;
     }
     let mut args = vec!["--custom-gguf".to_string(), target.to_string_lossy().into_owned(), "--yes".into(), "--no-start".into()];
+    // pictures: the CPU reader, and only where the engine has one (setup would turn them off anyway, and say so)
+    match vision {
+        Some("yes") if poly_vision_support(dir.to_string()).is_ok_and(|v| v.available) => args.extend(["--vision".into(), "cpu".into()]),
+        Some("no") => args.extend(["--vision".into(), "no".into()]),
+        _ => {}
+    }
     let data = store::load_settings().polystrata_data_dir;
     if !data.trim().is_empty() {
         args.extend(["--data-dir".into(), data.trim().to_string()]);
@@ -758,5 +837,21 @@ mod tests {
         assert!(custom_target(&other.to_string_lossy()).is_err());
         assert!(custom_target(&d.join("missing.gguf").to_string_lossy()).is_err());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_amd_engine_has_no_image_reader_and_the_page_says_so() {
+        // the build file of the ready-made AMD engine installed on this PC
+        let amd = r#"{"source":"release-hip","backend":"hip","platform":"windows-x64","family":"rdna4","vision":"none","version":"0.1.66"}"#;
+        let v = vision_support(Some(amd), false);
+        assert!(!v.available && v.backend == "hip", "{v:?}");
+        assert!(v.reason.contains("AMD") && v.reason.contains("no image reader") && v.reason.contains("build file says so"), "{}", v.reason);
+        // a reader program beside the engine (a build from source) counts, whatever the file says
+        assert!(vision_support(Some(amd), true).available);
+        // an engine whose build file names a reader
+        assert!(vision_support(Some(r#"{"backend":"cuda","vision":"gpu"}"#), false).available);
+        // no build file and no reader: not available, and it does not claim the file said so
+        let none = vision_support(None, false);
+        assert!(!none.available && !none.reason.contains("build file says so"));
     }
 }

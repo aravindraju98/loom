@@ -826,6 +826,7 @@ pub async fn eval_run(app: AppHandle, ids: Option<Vec<String>>, code_map: Option
                 mode: None,
                 run_mode: Some("auto".into()),
                 verify,
+                kv_cache: Some("off".into()),
             };
             let (end, transcript) = run_headless(&app, args).await;
             *CURRENT.lk() = None;

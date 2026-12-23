@@ -1,4 +1,5 @@
-//! Pictures a tool returned (a browser tool through MCP), kept as files beside the chats, not inside them.
+//! Pictures a tool returned (a browser tool through MCP), kept as files beside the chats, not inside them: in the
+//! project's `.harness/shots/<chat>`, or in the app's data folder when there is no project folder.
 //!
 //! The tool message only records the file name (`ui.shots`). When a request is built, the newest `KEEP`
 //! pictures are loaded and sent as a user message placed right after the tool results they belong to; older
@@ -6,7 +7,7 @@
 //! never saved, never re-sent from a reloaded chat as a stale picture, and costs nothing once it falls out of
 //! the newest two. Deleting a chat deletes its pictures; old ones are swept at start.
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// How many of the newest pictures go back to the model.
@@ -26,8 +27,9 @@ fn safe(s: &str) -> String {
     s.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(80).collect()
 }
 
-fn chat_dir(chat: &str) -> PathBuf {
-    root().join(safe(chat))
+/// A project's own store of pictures; None without a project folder.
+fn project_root(ws: &Path) -> Option<PathBuf> {
+    (!ws.as_os_str().is_empty() && ws.is_dir()).then(|| ws.join(".harness").join("shots"))
 }
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -90,7 +92,7 @@ fn mime_of(name: &str) -> &'static str {
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Keep a picture (base64 from the tool) for this chat; the file name to record on the tool message.
-pub fn save(chat: &str, mime: &str, b64: &str) -> Result<String, String> {
+pub fn save(ws: &Path, chat: &str, mime: &str, b64: &str) -> Result<String, String> {
     if safe(chat).is_empty() {
         return Err("no chat to keep the picture for".into());
     }
@@ -98,7 +100,9 @@ pub fn save(chat: &str, mime: &str, b64: &str) -> Result<String, String> {
     if bytes.len() > MAX_BYTES {
         return Err(format!("the picture is {} MB; the limit is {} MB", bytes.len() / 1_000_000, MAX_BYTES / 1_000_000));
     }
-    let dir = chat_dir(chat);
+    // a project that cannot be written (read-only) falls back to the app's folder
+    let base = project_root(ws).filter(|d| crate::util::private_dir(d).is_ok()).unwrap_or_else(root);
+    let dir = base.join(safe(chat));
     std::fs::create_dir_all(&dir).map_err(|e| format!("could not keep the picture: {e}"))?;
     let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
     let name = format!("{ms}-{}.{}", COUNTER.fetch_add(1, Ordering::SeqCst), ext_of(mime));
@@ -107,24 +111,28 @@ pub fn save(chat: &str, mime: &str, b64: &str) -> Result<String, String> {
 }
 
 /// The picture as a data URL, for the request. None when the file is gone.
-pub fn data_url(chat: &str, name: &str) -> Option<String> {
+pub fn data_url(ws: &Path, chat: &str, name: &str) -> Option<String> {
     if name.is_empty() || name.contains(['/', '\\']) || name.contains("..") {
         return None;
     }
-    let bytes = std::fs::read(chat_dir(chat).join(name)).ok()?;
+    let bytes = project_root(ws).into_iter().chain([root()]).find_map(|d| std::fs::read(d.join(safe(chat)).join(name)).ok())?;
     Some(format!("data:{};base64,{}", mime_of(name), encode_b64(&bytes)))
 }
 
-/// Forget a deleted chat's pictures.
-pub fn delete_chat(chat: &str) {
+/// Forget a deleted chat's pictures. `ws`: the project the chat belongs to.
+pub fn delete_chat(ws: &Path, chat: &str) {
     if !safe(chat).is_empty() {
-        let _ = std::fs::remove_dir_all(chat_dir(chat));
+        for d in project_root(ws).into_iter().chain([root()]) {
+            let _ = std::fs::remove_dir_all(d.join(safe(chat)));
+        }
     }
 }
 
 /// Remove pictures older than `days` (and folders left empty): a chat nobody opens does not keep them forever.
-pub fn sweep(days: u64) {
-    sweep_in(&root(), days * 86_400);
+pub fn sweep(days: u64, projects: &[PathBuf]) {
+    for d in projects.iter().filter_map(|p| project_root(p)).chain([root()]) {
+        sweep_in(&d, days * 86_400);
+    }
 }
 
 fn sweep_in(root: &std::path::Path, max_age_secs: u64) {
@@ -147,7 +155,7 @@ fn sweep_in(root: &std::path::Path, max_age_secs: u64) {
 /// The messages as the request sends them: after each run of tool results that returned pictures among the newest
 /// `KEEP`, one user message carrying those pictures. `msgs` is not changed and the extra messages are not stored.
 /// Without a model that reads pictures nothing is added.
-pub fn inject(msgs: &[Value], chat: &str, vision: bool) -> Vec<Value> {
+pub fn inject(msgs: &[Value], ws: &Path, chat: &str, vision: bool) -> Vec<Value> {
     if !vision {
         return msgs.to_vec();
     }
@@ -169,7 +177,7 @@ pub fn inject(msgs: &[Value], chat: &str, vision: bool) -> Vec<Value> {
             continue;
         }
         for (_, name) in newest.iter().filter(|(at, _)| *at == i) {
-            if let Some(url) = data_url(chat, name) {
+            if let Some(url) = data_url(ws, chat, name) {
                 group.push((m["name"].as_str().unwrap_or("tool").to_string(), url));
             }
         }
@@ -205,22 +213,22 @@ mod tests {
     #[test]
     fn a_picture_is_kept_as_a_file_and_read_back() {
         let chat = "shots-a";
-        let name = save(chat, "image/png", &encode_b64(b"\x89PNGdata")).unwrap();
+        let name = save(Path::new(""), chat, "image/png", &encode_b64(b"\x89PNGdata")).unwrap();
         assert!(name.ends_with(".png"));
-        let url = data_url(chat, &name).unwrap();
+        let url = data_url(Path::new(""), chat, &name).unwrap();
         assert!(url.starts_with("data:image/png;base64,"));
         assert_eq!(decode_b64(url.split(',').nth(1).unwrap()).unwrap(), b"\x89PNGdata");
         // a name that points outside the chat's folder reads nothing
-        assert!(data_url(chat, "../x.png").is_none());
-        assert!(save(chat, "image/png", "!!").is_err());
-        delete_chat(chat);
-        assert!(data_url(chat, &name).is_none());
+        assert!(data_url(Path::new(""), chat, "../x.png").is_none());
+        assert!(save(Path::new(""), chat, "image/png", "!!").is_err());
+        delete_chat(Path::new(""), chat);
+        assert!(data_url(Path::new(""), chat, &name).is_none());
     }
 
     #[test]
     fn only_the_newest_pictures_go_back_and_after_their_tool_run() {
         let chat = "shots-b";
-        let names: Vec<String> = (0..3).map(|i| save(chat, "image/jpeg", &encode_b64(&[i as u8; 8])).unwrap()).collect();
+        let names: Vec<String> = (0..3).map(|i| save(Path::new(""), chat, "image/jpeg", &encode_b64(&[i as u8; 8])).unwrap()).collect();
         let msgs = vec![
             json!({"role":"user","content":"look"}),
             tool("1", &[&names[0]]),
@@ -229,7 +237,7 @@ mod tests {
             tool("3", &[&names[2]]),
             json!({"role":"assistant","content":"done"}),
         ];
-        let sent = inject(&msgs, chat, true);
+        let sent = inject(&msgs, Path::new(""), chat, true);
         assert_eq!(msgs.len(), 6, "the conversation itself is untouched");
         let users: Vec<usize> = sent.iter().enumerate().filter(|(_, m)| m["ui"]["transient"] == true).map(|(i, _)| i).collect();
         // the oldest picture (names[0]) is dropped; names[1] follows tool 2's run, names[2] follows tool 3
@@ -240,22 +248,22 @@ mod tests {
         assert!(sent[users[0]]["ui"]["images"][0].as_str().unwrap().starts_with("data:image/jpeg;base64,"));
         // tool results of one assistant turn stay together: the picture message comes after the last of them
         let two = vec![json!({"role":"assistant","content":""}), tool("a", &[&names[0]]), tool("b", &[&names[1]]), json!({"role":"assistant","content":"x"})];
-        let s = inject(&two, chat, true);
+        let s = inject(&two, Path::new(""), chat, true);
         assert_eq!(s.len(), 5);
         assert_eq!(s[3]["ui"]["images"].as_array().unwrap().len(), 2);
         assert_eq!(s[2]["tool_call_id"], "b");
-        delete_chat(chat);
+        delete_chat(Path::new(""), chat);
     }
 
     #[test]
     fn nothing_is_added_without_vision_or_when_a_file_is_gone() {
         let chat = "shots-c";
-        let n = save(chat, "image/png", &encode_b64(b"x")).unwrap();
+        let n = save(Path::new(""), chat, "image/png", &encode_b64(b"x")).unwrap();
         let msgs = vec![tool("1", &[&n])];
-        assert_eq!(inject(&msgs, chat, false).len(), 1);
-        delete_chat(chat);
-        assert_eq!(inject(&msgs, chat, true).len(), 1, "a deleted file is skipped, not an error");
-        assert_eq!(inject(&[json!({"role":"user","content":"hi"})], chat, true).len(), 1);
+        assert_eq!(inject(&msgs, Path::new(""), chat, false).len(), 1);
+        delete_chat(Path::new(""), chat);
+        assert_eq!(inject(&msgs, Path::new(""), chat, true).len(), 1, "a deleted file is skipped, not an error");
+        assert_eq!(inject(&[json!({"role":"user","content":"hi"})], Path::new(""), chat, true).len(), 1);
     }
 
     #[test]
@@ -271,5 +279,20 @@ mod tests {
         sweep_in(&dir, 1);
         assert!(!chat.join("a.png").exists() && !chat.exists(), "an old picture and its empty folder go");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_projects_pictures_live_in_its_harness_folder() {
+        let ws = std::env::temp_dir().join(format!("harness shots ws {}", std::process::id()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let old = save(Path::new(""), "shots-p", "image/png", &encode_b64(b"old")).unwrap();
+        let name = save(&ws, "shots-p", "image/png", &encode_b64(b"new")).unwrap();
+        let dir = ws.join(".harness").join("shots");
+        assert!(dir.join("shots-p").join(&name).is_file() && dir.join(".gitignore").is_file());
+        assert!(data_url(&ws, "shots-p", &name).is_some());
+        assert!(data_url(&ws, "shots-p", &old).is_some(), "pictures kept by an earlier version are still found");
+        delete_chat(&ws, "shots-p");
+        assert!(!dir.join("shots-p").exists() && data_url(&ws, "shots-p", &old).is_none());
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

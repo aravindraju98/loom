@@ -2,7 +2,7 @@ import { signal } from "@preact/signals";
 import { useEffect, useState } from "preact/hooks";
 import { open as pickFolder } from "@tauri-apps/plugin-dialog";
 import { api } from "./api";
-import type { PolyCatalog, PolyFamily, PolyInstall, PolyInstallArgs, PolyJob, PolyPlan, PolySize } from "./api";
+import type { PolyCatalog, PolyFamily, PolyInstall, PolyInstallArgs, PolyJob, PolyPlan, PolySize, PolyVision } from "./api";
 import { Icon } from "./icons";
 import { errText, openSettings, refreshModels, toast } from "./state";
 import { Modal } from "./ui/Modal";
@@ -22,6 +22,8 @@ const lastArgs = signal<Record<string, PolyInstallArgs | undefined>>({});
 const onlyFits = signal(false);
 const polling = new Set<string>();
 const announced = new Set<string>();
+/** installs whose engine was already fixed once: a second failure is shown, not retried */
+const fixed = new Set<string>();
 
 /** The install to use by default: a git clone on the newest release, else the first one listed. */
 export function defaultInstall(list: PolyInstall[]): string {
@@ -76,6 +78,28 @@ async function loadCatalog(dir: string, force = false) {
   }
 }
 
+/** Setup stopped because it found no engine to install (its test of a new engine may have used the wrong model). */
+export function stoppedWithoutEngine(j: PolyJob | null): boolean {
+  return !!j && !j.running && j.result === "failed" && /no ready-made .*engine|no engine from the update feed/i.test([j.error, ...(j.last_lines ?? [])].join("\n"));
+}
+
+/** Install the engine when the cause is one Harness can fix, then start the same install again. */
+async function fixEngine(dir: string, j: PolyJob): Promise<boolean> {
+  const args = lastArgs.value[dir]; // without the choices made in this session, Continue is left to the user
+  if (!args || !stoppedWithoutEngine(j)) return false;
+  const key = `${dir}|${args.family}|${args.model}`;
+  if (fixed.has(key)) return false;
+  fixed.add(key);
+  jobs.value = { ...jobs.value, [dir]: { ...j, running: true, fixing: true, error: undefined, download: undefined, parts: undefined, label: "Installing PolyStrata's engine: its own setup tested it with the wrong model" } };
+  try {
+    if ((await api.polyEngineRepair(dir)) && (await startInstall(dir, args))) return true;
+  } catch (e) {
+    toast(`Couldn't install PolyStrata's engine: ${errText(e)}`, "error");
+  }
+  jobs.value = { ...jobs.value, [dir]: j };
+  return false;
+}
+
 async function follow(dir: string) {
   if (polling.has(dir)) return;
   polling.add(dir);
@@ -90,6 +114,7 @@ async function follow(dir: string) {
       }
       jobs.value = { ...jobs.value, [dir]: j };
       if (!j?.running) {
+        if (j && (await fixEngine(dir, j))) continue;
         const key = j ? jobKey(dir, j) : "";
         if (j && !announced.has(key) && (j.result === "installed" || j.result === "failed")) {
           announced.add(key);
@@ -149,7 +174,7 @@ function JobCard({ dir, job }: { dir: string; job: PolyJob }) {
       <div class="rt-head">
         <h3>{job.running ? "Installing" : job.result === "installed" ? "Installed" : "Install stopped"} {job.model}</h3>
         <span class="hint grow">{job.family}</span>
-        {job.running && <button class="sm" disabled={stopping} onClick={() => void cancel()}>{stopping ? "Stopping…" : "Stop"}</button>}
+        {job.running && !job.fixing && <button class="sm" disabled={stopping} onClick={() => void cancel()}>{stopping ? "Stopping…" : "Stop"}</button>}
         {failed && <button class="sm primary" onClick={retry}>Continue</button>}
       </div>
       {job.running && pct !== null && (
@@ -167,7 +192,7 @@ function JobCard({ dir, job }: { dir: string; job: PolyJob }) {
           <pre class="rt-log">{job.last_lines.join("\n")}</pre>
         </details>
       ) : null}
-      {job.running && <div class="hint small">Runs in the background, also if you close the app. Stopping keeps what's downloaded.</div>}
+      {job.running && !job.fixing && <div class="hint small">Runs in the background, also if you close the app. Stopping keeps what's downloaded.</div>}
     </section>
   );
 }
@@ -213,9 +238,13 @@ const DFLASH2_FAMILIES = ["qwen", "gyro", "unsloth", "coder"];
 function PlanDialog({ dir, fam, size, cat, onClose }: { dir: string; fam: PolyFamily; size: PolySize; cat: PolyCatalog; onClose: () => void }) {
   const [args, setArgs] = useState<PolyInstallArgs>({ family: fam.family, model: size.model, context: undefined });
   const [plan, setPlan] = useState<PolyPlan | null>(null);
+  const [vis, setVis] = useState<PolyVision | null>(null);
   const [err, setErr] = useState("");
   const [loading, setLoading] = useState(true);
   const [starting, setStarting] = useState(false);
+  useEffect(() => {
+    void api.polyVisionSupport(dir).then(setVis).catch(() => {});
+  }, [dir]);
   useEffect(() => {
     let live = true;
     setLoading(true);
@@ -266,10 +295,15 @@ function PlanDialog({ dir, fam, size, cat, onClose }: { dir: string; fam: PolyFa
         {fam.images && size.images && (
           <label class="field">
             Pictures
-            <select value={args.vision ?? (plan?.images === "no" ? "no" : "yes")} onChange={(e) => set("vision", (e.target as HTMLSelectElement).value)}>
-              <option value="yes">Yes: the model can read images (a little more to download)</option>
+            <select
+              disabled={vis !== null && !vis.available}
+              value={vis && !vis.available ? "no" : args.vision ?? (plan?.images === "no" ? "no" : "cpu")}
+              onChange={(e) => set("vision", (e.target as HTMLSelectElement).value)}
+            >
+              <option value="cpu">Yes: the model can read images (the CPU reads them; a little more to download)</option>
               <option value="no">No: text only</option>
             </select>
+            {vis && <span class="hint small">{vis.reason}</span>}
           </label>
         )}
         <label class="field">

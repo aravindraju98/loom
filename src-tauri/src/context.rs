@@ -274,7 +274,7 @@ pub fn collect_requests(head: &[Value]) -> Vec<String> {
     for m in head {
         if is_summary(m) {
             all.extend(m["ui"]["requests"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)));
-        } else if m["role"] == "user" {
+        } else if m["role"] == "user" && m["ui"]["notice"] != "wrapup" {
             let t = m["content"].as_str().unwrap_or("").trim();
             if !t.is_empty() {
                 all.push(clip(t, REQUEST_CHARS));

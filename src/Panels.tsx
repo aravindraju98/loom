@@ -1,14 +1,16 @@
 import { useEffect, useState } from "preact/hooks";
 import { api, fmtBytes } from "./api";
+import type { MemInfo } from "./api";
+import { fitVerdict, fmtCtx, loadChoices } from "./memfit";
 import { PLAYWRIGHT, playwrightState, withPlaywright, type PlaywrightState } from "./playwrightConfig";
 import {
-  engine, loadError, loadModel, mcp, models, modelsLoading, openSettings, refreshMcp, refreshModels, saveSettings, scanError,
+  engine, loadError, loadModel, mcp, models, modelsLoading, refreshMcp, refreshModels, saveSettings, scanError,
   settings, unloadModel,
 } from "./state";
 
 import { Icon } from "./icons";
 import { openLoadDialog } from "./loadDialogState";
-import { PolySetupDialog } from "./PolySetup";
+import { PolySetupDialog, PolyVisionDialog } from "./PolySetup";
 import { RemoteEndpoints } from "./ServerPanel";
 
 const ENGINE_LABEL: Record<string, string> = { polystrata: "PolyStrata", llama: "llama.cpp", openai: "remote" };
@@ -18,7 +20,16 @@ const ENGINE_LABEL: Record<string, string> = { polystrata: "PolyStrata", llama: 
 export function ModelsPanel() {
   const [log, setLog] = useState<string[] | null>(null);
   const [setupFor, setSetupFor] = useState<{ id: string; name: string } | null>(null);
+  const [visionFor, setVisionFor] = useState<{ id: string; name: string } | null>(null);
+  const [mem, setMem] = useState<MemInfo | null>(null);
   const st = engine.value;
+  // free memory changes when a model loads or unloads, and while other apps are used
+  useEffect(() => {
+    const read = () => void api.memInfo().then(setMem).catch(() => setMem(null));
+    read();
+    window.addEventListener("focus", read);
+    return () => window.removeEventListener("focus", read);
+  }, [st.state, st.model_id, models.value]);
   useEffect(() => {
     if (log === null) return;
     const t = setInterval(() => void api.engineLog().then(setLog), 1500);
@@ -50,45 +61,84 @@ export function ModelsPanel() {
       {models.value.length === 0 && !modelsLoading.value && !scanError.value && (
         <div class="hint">No .gguf models found in {(settings.value?.model_dirs ?? []).join(", ")}. Add folders in Settings or download from the Hub tab.</div>
       )}
-      {models.value.map((m) => {
-        const active = st.model_id === m.id && st.state !== "idle";
-        return (
-          <div class={`mrow ${active ? "active" : ""}`} key={m.id}>
-            <div class="grow">
-              <div class="menu-name ellipsis" title={m.name}>{m.name}</div>
-              <div class="menu-sub">
-                {m.quant} · {fmtBytes(m.size_bytes)}{m.moe ? " · MoE" : ""}
-                {m.mmproj ? <> · <Icon name="eye" size={11} /></> : null}
-              </div>
-              {m.moe && !m.profile && (
-                <div class="hint small">
-                  Not set up for PolyStrata.{" "}
-                  <button class="link-btn" onClick={() => setSetupFor({ id: m.id, name: m.name })}>Set it up</button>, or add the PolyStrata folder that has it in{" "}
-                  <button class="link-btn" onClick={() => openSettings("agent")}>Agent settings</button>.
-                </div>
-              )}
-            </div>
-            <select
-              class="mini"
-              value={m.engine}
-              onChange={(e) => void setOverride(m.id, (e.target as HTMLSelectElement).value)}
-              title="Engine that runs this model"
-              aria-label="Engine"
-            >
-              <option value="polystrata" disabled={!m.profile}>{m.profile ? "PolyStrata" : "PolyStrata (not set up)"}</option>
-              <option value="llama">llama.cpp</option>
-            </select>
-            <button class="icon-btn" title="Load options (context, KV cache, GPU layers…)" aria-label={`Load options for ${m.name}`} onClick={() => openLoadDialog(m)}>
-              <Icon name="settings" />
-            </button>
-            {active ? (
-              <button class="icon-btn danger" title="Unload" aria-label="Unload" onClick={() => void unloadModel()}><Icon name="stop" /></button>
-            ) : (
-              <button class="icon-btn primary" title="Load" aria-label="Load" disabled={st.state === "loading"} onClick={() => void loadModel(m.id, m.engine)}><Icon name="play" /></button>
-            )}
+      {mem && (mem.vram_total > 0 || mem.ram_total > 0) && (
+        <div class="hint mfree" title={mem.engine_vram || mem.engine_ram ? "Counts the loaded model's memory as free, because loading another one unloads it first" : undefined}>
+          {mem.gpu ? `${mem.gpu}: ` : ""}
+          {mem.vram_total > 0 && `${fmtBytes(mem.vram_free)} of ${fmtBytes(mem.vram_total)} VRAM`}
+          {mem.vram_total > 0 && mem.ram_total > 0 && " and "}
+          {mem.ram_total > 0 && `${fmtBytes(mem.ram_free)} of ${fmtBytes(mem.ram_total)} RAM`}
+          {" free for a model"}
+        </div>
+      )}
+      {models.value.length > 0 && (
+        <div class="mtable" role="table" aria-label="Models">
+          <div class="mrow mhead" role="row">
+            <span role="columnheader">Model</span>
+            <span role="columnheader">Size</span>
+            <span role="columnheader">Context</span>
+            <span role="columnheader">On this PC</span>
+            <span role="columnheader">Engine</span>
+            <span role="columnheader" aria-label="Actions" />
           </div>
-        );
-      })}
+          {models.value.map((m) => {
+            const active = st.model_id === m.id && st.state !== "idle";
+            const running = active && (st.state === "ready" || st.state === "loading");
+            const s = settings.value;
+            const cfg = s?.model_configs?.[m.id] ?? {};
+            const ctx = (running && st.ctx) || (s ? loadChoices(m, m.engine, cfg, s).ctx : 0);
+            const draft = models.value.find((x) => x.id === cfg.draft_model)?.size_bytes ?? 0;
+            const fit = running
+              ? { tone: st.state === "ready" ? "ok" : "warn", label: st.state === "ready" ? "Loaded" : "Loading…", detail: "" }
+              : s ? fitVerdict(m, m.engine, cfg, s, mem, draft) : null;
+            return (
+              <div class={`mrow ${active ? "active" : ""}`} role="row" key={m.id}>
+                <div class="m-name" role="cell">
+                  <div class="menu-name ellipsis" title={m.name}>{m.name}</div>
+                  <div class="menu-sub">
+                    {m.quant}{m.moe ? " · MoE" : ""}
+                    {m.mmproj ? <> · <span title="Reads images"><Icon name="eye" size={11} /></span></> : null}
+                  </div>
+                </div>
+                <span class="m-size" role="cell">{fmtBytes(m.size_bytes)}</span>
+                <span class="m-ctx" role="cell" title={ctx ? `${ctx.toLocaleString()} tokens` : "The context set in this model's PolyStrata profile"}>{ctx ? fmtCtx(ctx) : "Profile's"}</span>
+                <div class={`m-fit ${fit?.tone ?? "none"}`} role="cell">
+                  {fit && <div class="m-verdict">{fit.label}</div>}
+                  {fit?.detail && <div class="menu-sub">{fit.detail}</div>}
+                </div>
+                <div class="m-engine" role="cell">
+                  <select
+                    class="mini"
+                    value={m.engine}
+                    onChange={(e) => void setOverride(m.id, (e.target as HTMLSelectElement).value)}
+                    title="Engine that runs this model"
+                    aria-label={`Engine for ${m.name}`}
+                  >
+                    <option value="polystrata" disabled={!m.profile}>{m.profile ? "PolyStrata" : "PolyStrata (not set up)"}</option>
+                    <option value="llama">llama.cpp</option>
+                  </select>
+                  {m.moe && !m.profile && (
+                    <button class="link-btn m-link" title="Set this model up for PolyStrata. If you already have a PolyStrata folder with it, add that folder in Settings → Agent" onClick={() => setSetupFor({ id: m.id, name: m.name })}>Set up PolyStrata</button>
+                  )}
+                  {m.profile && m.poly_vision === "can" && (
+                    <button class="link-btn m-link" title="PolyStrata reads only text for this model. Set it up to read images too" onClick={() => setVisionFor({ id: m.id, name: m.name })}>Add image input</button>
+                  )}
+                </div>
+                <div class="m-act" role="cell">
+                  <button class="icon-btn" title="Load options (context, KV cache, GPU layers…)" aria-label={`Load options for ${m.name}`} onClick={() => openLoadDialog(m)}>
+                    <Icon name="settings" />
+                  </button>
+                  {active ? (
+                    <button class="icon-btn danger" title="Unload" aria-label={`Unload ${m.name}`} onClick={() => void unloadModel()}><Icon name="stop" /></button>
+                  ) : (
+                    <button class="icon-btn primary" title="Load" aria-label={`Load ${m.name}`} disabled={st.state === "loading"} onClick={() => void loadModel(m.id, m.engine)}><Icon name="play" /></button>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+      {visionFor && <PolyVisionDialog model={visionFor.id} name={visionFor.name} onClose={() => setVisionFor(null)} />}
       {setupFor && <PolySetupDialog model={setupFor.id} name={setupFor.name} onClose={() => setSetupFor(null)} />}
       <details class="fold">
         <summary>Remote endpoints</summary>

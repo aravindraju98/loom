@@ -2,16 +2,14 @@ import type { ComponentChildren } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { api, fmtBytes } from "./api";
 import type { LoadConfig, MemInfo, ModelEntry, Settings } from "./api";
-import { estimateFit, estimateLlama, kvBytes, polyRamWarning } from "./memfit";
+import { DEFAULT_KV, estimateLoad, fmtCtx, polyRamWarning } from "./memfit";
 import { loadDialogFor } from "./loadDialogState";
 import { engine, loadModel, models, saveSettings, settings } from "./state";
 import { Modal } from "./ui/Modal";
 
-export { estimateFit, kvBytes } from "./memfit";
+export { DEFAULT_KV, estimateFit, kvBytes } from "./memfit";
 export { loadDialogFor, openLoadDialog } from "./loadDialogState";
 
-/** The KV cache type when none is chosen (also the Rust side's DEFAULT_KV) */
-export const DEFAULT_KV = "q8_0";
 const LLAMA_KV = ["f16", "q8_0", "q5_1", "q5_0", "q4_1", "q4_0", "iq4_nl", "bf16", "f32"];
 /** strata-poly --kv formats; which ones a model takes depends on its family */
 const POLY_KV: [string, string][] = [
@@ -22,6 +20,15 @@ const POLY_KV: [string, string][] = [
   ["int8k", "Gemma 4, keys only"],
   ["fp8", "Inkling 2"],
 ];
+/** the standard engine's --kv formats */
+const STRATA_KV: [string, string][] = [
+  ["fp16", "full size"],
+  ["int8", "half size, answers barely change"],
+  ["k8v4", "about 3/8 size, answers change a little"],
+  ["q4_0", "quarter size, answers change more"],
+];
+/** a format chosen under strata-poly's names, as the standard engine calls it (engine.rs strata_kv) */
+export const strataKv = (kv: string | undefined) => (kv === "q8_0" || kv === "int8k" || kv === "fp8" ? "int8" : kv);
 const CTX_PRESETS = [4096, 8192, 16384, 32768, 65536, 131072, 262144];
 /** -ngl at or above the layer count: everything on the GPU, the output layer too */
 const ALL_LAYERS = 999;
@@ -50,8 +57,6 @@ export function limitsFor(m: ModelEntry, mem: MemInfo | null) {
     cores: mem?.cpu_cores || 0,
   };
 }
-
-const fmtCtx = (n: number) => (n >= 1024 ? `${Math.round(n / 1024)}k` : String(n));
 
 /**
  * One LM Studio-style option: a slider with its limit, a number box (kept inside the limits) and, while unset,
@@ -139,15 +144,10 @@ function LoadDialog({ m, onClose }: { m: ModelEntry; onClose: () => void }) {
   const set = <K extends keyof LoadConfig>(k: K, v: LoadConfig[K]) => setC((old) => ({ ...old, [k]: v }));
 
   const poly = m.engine === "polystrata";
+  /** PolyStrata's standard engine: it has few of strata-poly's options and stops at one it does not know */
+  const std = poly && m.poly_engine === "strata";
   const lim = limitsFor(m, mem);
-  const ctx = c.ctx ?? (poly ? 0 : s.ctx);
   const fa = c.flash_attn ?? s.flash_attn;
-  // unchosen = 8-bit (the profile's own --kv for PolyStrata, else its family's 8-bit format); V stays f16 without flash attention
-  const typeK = poly ? c.kv || "q8_0" : c.cache_type_k || s.cache_type_k || DEFAULT_KV;
-  const typeV = poly ? c.kv || "q8_0" : c.cache_type_v || s.cache_type_v || (fa === "off" ? "f16" : DEFAULT_KV);
-  // llama.cpp splits one context between parallel slots, so the KV size depends on the context only
-  const kv = ctx ? kvBytes(m.kv, ctx, typeK, typeV) : null;
-  const quantV = !poly && typeV !== "f16" && typeV !== "bf16" && typeV !== "f32";
 
   // GPU layers: unset = the global setting; -1 = automatic (fit); ≥ layers = all
   const gl = c.gpu_layers ?? s.gpu_layers;
@@ -157,15 +157,9 @@ function LoadDialog({ m, onClose }: { m: ModelEntry; onClose: () => void }) {
     .sort((a, b) => Number(b.arch === m.arch) - Number(a.arch === m.arch) || a.size_bytes - b.size_bytes);
   const draft = drafts.find((x) => x.id === c.draft_model);
 
-  const est = poly
-    ? { ...estimateFit(m.engine, m.size_bytes, kv, mem), vram: 0, ram: 0 }
-    : (() => {
-        const e = estimateLlama({
-          weights: m.size_bytes, layers: lim.layers, gpuLayers: autoLayers ? null : gl, cpuMoe: c.cpu_moe ?? 0, moe: m.moe,
-          kv, kvOffload: c.kv_offload ?? true, draft: draft?.size_bytes ?? 0,
-        }, mem);
-        return { ...e, need: e.vram + e.ram };
-      })();
+  const est = estimateLoad(m, m.engine, c, s, mem, draft?.size_bytes ?? 0);
+  const { ctx, typeK, typeV, kv } = est;
+  const quantV = !poly && typeV !== "f16" && typeV !== "bf16" && typeV !== "f32";
   const fit = est.fit;
   const ramWarn = poly ? polyRamWarning(m.size_bytes, kv, mem) : null;
 
@@ -251,11 +245,12 @@ function LoadDialog({ m, onClose }: { m: ModelEntry; onClose: () => void }) {
           <>
           <Section title="PolyStrata">
             <label>KV cache type
-              <select value={c.kv ?? ""} onChange={(e) => set("kv", (e.target as HTMLSelectElement).value || undefined)}>
-                <option value="">Profile's (8-bit when it sets none)</option>
-                {POLY_KV.map(([t, what]) => <option key={t} value={t}>{t} · {what}</option>)}
+              <select value={(std ? strataKv(c.kv) : c.kv) ?? ""} onChange={(e) => set("kv", (e.target as HTMLSelectElement).value || undefined)}>
+                <option value="">Default ({m.poly_kv || "fp16"})</option>
+                {(std ? STRATA_KV : POLY_KV).map(([t, what]) => <option key={t} value={t}>{t} · {what}</option>)}
               </select>
             </label>
+            {!std && <>
             <Slider label="CPU threads" value={c.threads} min={1} max={lim.threads || 64} def={polyThreads} defLabel="auto (70%)" onChange={(v) => set("threads", v)}
               hint={<>For the experts that are not on the GPU. {threadsHint}</>} />
             <Slider label="Tail skip" value={c.tail_skip} min={0} max={Math.max(1, (lim.expertsUsed || 8) - 1)} def={0} defLabel="profile's"
@@ -263,6 +258,7 @@ function LoadDialog({ m, onClose }: { m: ModelEntry; onClose: () => void }) {
               hint={`Of the ${lim.expertsUsed || 8} experts each word uses, an expert that is not on the GPU and ranks after place N is left out: faster, answers change a little. 0 = never. PolyStrata's setup uses 6 for Qwen3.6.`} />
             <Toggle label="AMD: split attention values" hint="STRATA_HIP_VALUE_SPLIT, faster at long context" checked={!!c.hip_value_split} onChange={(v) => set("hip_value_split", v || undefined)} />
             <Toggle label="Claim VRAM once at load" hint="--vram-pool: more experts stay on the GPU; other apps get less VRAM" checked={!!c.vram_pool} onChange={(v) => set("vram_pool", v || undefined)} />
+            </>}
             <label>Guess ahead
               <select value={c.poly_drafting ?? (c.poly_draft === false ? "off" : "")}
                 onChange={(e) => setC((old) => ({ ...old, poly_draft: undefined, poly_drafting: (e.target as HTMLSelectElement).value || undefined }))}>
@@ -276,6 +272,7 @@ function LoadDialog({ m, onClose }: { m: ModelEntry; onClose: () => void }) {
             </label>
           </Section>
           <Section title="PolyStrata: memory and speed" open={false}>
+            {!std && <>
             <Slider label="Prompt batch" value={c.prompt_batch} min={128} max={4096} step={128} def={1024} defLabel="1024 (default)" onChange={(v) => set("prompt_batch", v)}
               hint="Prompt tokens read at a time. Larger reads long prompts faster and takes about 1.4 MiB of VRAM per token." />
             <Slider label="Expert swaps" value={c.expert_swaps} min={0} max={256} step={8} def={64} defLabel="64 (default)" onChange={(v) => set("expert_swaps", v)}
@@ -285,11 +282,12 @@ function LoadDialog({ m, onClose }: { m: ModelEntry; onClose: () => void }) {
               onChange={(v) => set("ram_experts_mib", v === undefined ? undefined : v * 1024)}
               hint="RAM held for the experts that are not on the GPU. Less leaves more for other programs, but those experts are read from disk again. Auto: all of them when they fit in free RAM." />
             <Toggle label="Lock experts in RAM" hint="--lock-experts: steadier speed; Windows can't give that RAM to other programs" checked={!!c.lock_experts} onChange={(v) => set("lock_experts", v || undefined)} />
+            </>}
             <label>Extra PolyStrata arguments
-              <input class="code-edit-sm" placeholder="e.g. --kv-whole --cache-bias 0.5" value={c.poly_extra_args ?? ""}
+              <input class="code-edit-sm" placeholder={std ? "e.g. --ram-keep-gib 4" : "e.g. --kv-whole --cache-bias 0.5"} value={c.poly_extra_args ?? ""}
                 onInput={(e) => set("poly_extra_args", (e.target as HTMLInputElement).value || undefined)} />
             </label>
-            <div class="hint small">Any strata-poly option; each one replaces the same option in the profile. The full list is in its <code>--help</code>.</div>
+            <div class="hint small">{std ? "This model runs on PolyStrata's standard engine, which places experts by itself. Any option of that engine" : "Any strata-poly option"}; each one replaces the same option in the profile. The full list is in its <code>--help</code>.</div>
           </Section>
           </>
         ) : (

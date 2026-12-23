@@ -186,7 +186,7 @@ pub fn schemas(tier: Tier) -> Vec<Value> {
           &["path"]),
         f("edit_lines", "Replace lines start..end (inclusive, numbers from your latest read_file) with new_text. new_text \"\" deletes them. To insert before line N without replacing, use start=N, end=N-1.",
           json!({"path":{"type":"string"},"start":{"type":"integer"},"end":{"type":"integer"},"new_text":{"type":"string"}}), &["path", "start", "end", "new_text"]),
-        f("write_file", "Create a new file, or replace a whole file you have read (set overwrite=true). For big new files write the first ~150 lines, then call again with append=true.",
+        f("write_file", "Create a new file, or replace a whole file you have read (set overwrite=true). To change part of an existing file use edit_file or edit_lines: writing a whole big file takes minutes and is refused if it has nothing in common with what is there. For big new files write the first ~150 lines, then call again with append=true.",
           json!({"path":{"type":"string"},"content":{"type":"string"},
                  "append":{"type":"boolean","description":"add to the end"},
                  "overwrite":{"type":"boolean","description":"replace an existing file entirely"}}), &["path", "content"]),
@@ -499,7 +499,7 @@ The loaded model cannot read images, so the picture is not shown. Describe it fr
         )
         .into());
     }
-    let name = crate::shots::save(&ctx.chat, mime, &crate::shots::encode_b64(&bytes))?;
+    let name = crate::shots::save(&ctx.ws, &ctx.chat, mime, &crate::shots::encode_b64(&bytes))?;
     Ok(ToolOut {
         text: format!(
             "{what}
@@ -519,7 +519,7 @@ async fn look_at_page(args: &Value, ctx: &ToolCtx) -> Result<ToolOut, String> {
     if !ctx.vision {
         return Ok(crate::browser::describe(&o, &look, "").into());
     }
-    match crate::shots::save(&ctx.chat, "image/png", &crate::shots::encode_b64(&look.png)) {
+    match crate::shots::save(&ctx.ws, &ctx.chat, "image/png", &crate::shots::encode_b64(&look.png)) {
         Ok(name) => Ok(ToolOut {
             text: crate::browser::describe(
                 &o,
@@ -905,6 +905,19 @@ fn load_existing(p: &Path) -> Result<Option<TextFile>, String> {
     Ok(Some(tf))
 }
 
+/// Does `new` reproduce much of `old`, line by line (ignoring indentation)? Then whoever wrote it worked from `old`.
+/// Only lines that say something count (6 characters or more); a file with fewer than 6 of them proves nothing either way.
+fn reproduces_much_of(old: &str, new: &str) -> bool {
+    use std::collections::HashSet;
+    let lines = |t: &str| -> HashSet<String> { t.lines().map(str::trim).filter(|l| l.chars().count() >= 6).map(String::from).collect() };
+    let old = lines(old);
+    if old.len() < 6 {
+        return false;
+    }
+    let new = lines(new);
+    old.intersection(&new).count() * 100 >= old.len() * 40
+}
+
 fn current_version(p: &Path) -> Option<String> {
     std::fs::read(p).ok().map(|b| textfile::version_of(&b))
 }
@@ -1011,7 +1024,10 @@ fn plan_change(name: &str, args: &Value, ctx: &ToolCtx) -> Result<Change, String
             let append = arg_bool(args, "append");
             if let Some(tf) = &before {
                 let unread = ctx.has_seen(&p).is_none() && !unchanged_since_agent_wrote(&p);
-                if !append && !tf.text.is_empty() && !arg_bool(args, "overwrite") && unread {
+                // Reads are counted per run, so a file read in an earlier run of the chat looks unread: its content
+                // proves the model knows it, because the new text reproduces much of the old. Refusing that wastes the
+                // whole generation (minutes, for a big file) and the model then writes it again.
+                if !append && !tf.text.is_empty() && !arg_bool(args, "overwrite") && unread && !reproduces_much_of(&tf.text, &content) {
                     return Err(format!(
                         "{rel} already exists ({} lines). Use edit_file to change part of it, or read it and call write_file with overwrite=true to replace it all.",
                         split_lines(&tf.text).len()
@@ -1289,7 +1305,7 @@ pub async fn run(name: &str, args: &Value, ctx: &ToolCtx) -> Result<ToolOut, Str
             crate::bgtasks::start(ws, &ctx.chat, &cmd, &ctx.sandbox).map(ToolOut::from)
         }
         "task_output" => crate::bgtasks::output(arg_str(args, "id")?, max).map(ToolOut::from),
-        "task_stop" => crate::bgtasks::stop(arg_str(args, "id")?).map(ToolOut::from),
+        "task_stop" => crate::bgtasks::stop_by_model(arg_str(args, "id")?).map(ToolOut::from),
         "run_shell" => {
             let cmd = arg_str(args, "command")?.to_string();
             let secs = args.get("timeout_secs").and_then(|v| v.as_u64()).unwrap_or(60).clamp(1, 600);
@@ -1347,8 +1363,43 @@ pub async fn run(name: &str, args: &Value, ctx: &ToolCtx) -> Result<ToolOut, Str
     }
 }
 
+/// The exit code at the end of a `run_shell` result; None when the command did not run to its end.
+pub fn shell_exit(output: &str) -> Option<i32> {
+    output.rsplit_once("[exit code ")?.1.split(']').next()?.trim().parse().ok()
+}
+
+/// A finished command that exits with an error is a failed call, and says so first. The exceptions are searches and
+/// comparisons, where 1 means "nothing found" or "they differ".
+pub fn shell_result(cmd: &str, output: String) -> (bool, String) {
+    const ONE_IS_FINE: &[&str] = &["grep", "rg", "egrep", "fgrep", "findstr", "find", "diff", "test", "["];
+    let code = shell_exit(&output).unwrap_or(0);
+    let last = crate::policy::parts(cmd).and_then(|p| p.last().cloned()).unwrap_or_default().to_ascii_lowercase();
+    let mut w = last.split_whitespace();
+    let fine = match w.next() {
+        Some("git") => matches!(w.next(), Some("diff" | "grep")),
+        Some(c) => ONE_IS_FINE.contains(&c),
+        None => false,
+    };
+    if code == 0 || (code == 1 && fine) {
+        (true, output)
+    } else {
+        (false, format!("Error: exit code {code}\n{output}"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_command_that_exits_with_an_error_failed() {
+        let r = |cmd: &str, code: i32| shell_result(cmd, format!("x\n[exit code {code}]"));
+        assert!(r("npm test", 0).0);
+        let (ok, text) = r("npm test", 1);
+        assert!(!ok && text.starts_with("Error: exit code 1") && shell_exit(&text) == Some(1), "{text}");
+        assert!(r("cd a; rg foo", 1).0 && r("git diff --quiet", 1).0, "nothing found is an answer");
+        assert!(!r("rg foo", 2).0 && !r("rg foo; npm test", 1).0);
+        assert_eq!(shell_exit("timed out after 5s"), None);
+    }
+
     #[test]
     fn plan_names_are_short_and_safe() {
         assert_eq!(plan_slug("Quick fix: login!"), "quick-fix-login");
@@ -1642,8 +1693,8 @@ let users sign in
         let out = run("read_file", &json!({"path":"shot.png"}), &c).await.unwrap();
         assert!(out.text.contains("shot.png · picture · 1 KB, 2x1") && out.text.contains("follows in the next message"), "{}", out.text);
         let name = out.ui.as_ref().unwrap()["shots"][0].as_str().unwrap().to_string();
-        assert!(crate::shots::data_url("img-chat", &name).unwrap().starts_with("data:image/png;base64,"));
-        crate::shots::delete_chat("img-chat");
+        assert!(crate::shots::data_url(&c.ws, "img-chat", &name).unwrap().starts_with("data:image/png;base64,"));
+        crate::shots::delete_chat(&c.ws, "img-chat");
         // cannot see: told so, nothing kept
         let blind = ToolCtx::new(ws.clone(), Tier::Medium, None).with_chat("img-chat2");
         let out = run("read_file", &json!({"path":"shot.png"}), &blind).await.unwrap();
@@ -1670,8 +1721,8 @@ let users sign in
         assert!(out.text.contains("Title: \"Tool test\"") && out.text.contains("Hello tool") && out.text.contains("from the tool test"), "{}", out.text);
         assert!(out.text.contains("A picture of the page follows"), "{}", out.text);
         let name = out.ui.unwrap()["shots"][0].as_str().unwrap().to_string();
-        assert!(crate::shots::data_url("look-chat", &name).is_some());
-        crate::shots::delete_chat("look-chat");
+        assert!(crate::shots::data_url(&c.ws, "look-chat", &name).is_some());
+        crate::shots::delete_chat(&c.ws, "look-chat");
         // a model that cannot see gets the text, longer, and no picture
         let blind = ToolCtx::new(ws.clone(), Tier::Medium, None).with_chat("look-chat2");
         let out = run("screenshot", &json!({"url":"page.html"}), &blind).await.unwrap();
@@ -1720,11 +1771,11 @@ let users sign in
         let out = run("screenshot", &json!({"url":"localhost:5197","width":390,"height":844,"wait_ms":2500}), &c).await.unwrap_or_else(|e| panic!("{e}"));
         println!("took {:?}\n{}", t.elapsed(), out.text);
         let name = out.ui.unwrap()["shots"][0].as_str().unwrap().to_string();
-        let url = crate::shots::data_url("live-ui", &name).unwrap();
+        let url = crate::shots::data_url(&c.ws, "live-ui", &name).unwrap();
         if let Ok(path) = std::env::var("HARNESS_LIVE_SHOT") {
             std::fs::write(path, crate::shots::decode_b64(url.split(',').nth(1).unwrap()).unwrap()).unwrap();
         }
-        crate::shots::delete_chat("live-ui");
+        crate::shots::delete_chat(&c.ws, "live-ui");
     }
 
     #[tokio::test]
@@ -1818,5 +1869,44 @@ let users sign in
         assert!(is_app_data(Path::new("/p/.HARNESS/Chats/index.json")));
         assert!(!is_app_data(Path::new(r"D:\proj\.harness\plans\01-plan.md")), "plans are the agent's to write");
         assert!(!is_app_data(Path::new(r"D:\proj\src\chats\list.ts")), "a project folder named chats is not it");
+    }
+
+    #[test]
+    fn a_rewrite_that_reproduces_the_file_is_taken_as_knowing_it() {
+        let old: String = (1..=20).map(|i| format!("    let value_{i} = compute({i});\n")).collect();
+        // an improved version of the same file: most lines are the same
+        let improved: String = (1..=20)
+            .map(|i| if i % 4 == 0 { format!("    let renamed_{i} = compute({i}) + 1;\n") } else { format!("    let value_{i} = compute({i});\n") })
+            .collect();
+        assert!(reproduces_much_of(&old, &improved), "15 of 20 lines are the same");
+        // indentation does not matter
+        assert!(reproduces_much_of(&old, &old.replace("    ", "\t")));
+        // a different file
+        let other: String = (1..=20).map(|i| format!("print('something else entirely {i}')\n")).collect();
+        assert!(!reproduces_much_of(&old, &other));
+        // a few shared lines are not enough
+        let few = format!("{}{other}", (1..=4).map(|i| format!("    let value_{i} = compute({i});\n")).collect::<String>());
+        assert!(!reproduces_much_of(&old, &few));
+        // a tiny file proves nothing: it is refused as before (writing it again is cheap)
+        assert!(!reproduces_much_of("a = 1\nb = 2\n", "a = 1\nb = 2\nc = 3\n"));
+    }
+
+    #[tokio::test]
+    async fn write_file_replaces_a_file_it_clearly_knows_but_refuses_a_stranger() {
+        let ws = tmp("wf_known");
+        let c = ctx(&ws);
+        let old: String = (1..=20).map(|i| format!("    let value_{i} = compute({i});\n")).collect();
+        std::fs::write(ws.join("calc.rs"), &old).unwrap();
+        // not read in this run, no overwrite flag, but the content is the file with changes: accepted
+        let improved: String = old.replace("value_3", "renamed_3").replace("value_7", "renamed_7");
+        let r = ok("write_file", json!({"path": "calc.rs", "content": improved}), &c).await;
+        assert!(!r.contains("already exists"), "{r}");
+        assert!(std::fs::read_to_string(ws.join("calc.rs")).unwrap().contains("renamed_7"));
+        // a file the model has not seen, and content that has nothing to do with it: refused, with the way forward
+        std::fs::write(ws.join("other.rs"), &old).unwrap();
+        let unrelated: String = (1..=20).map(|i| format!("fn unrelated_{i}() {{}}\n")).collect();
+        let e = run("write_file", &json!({"path": "other.rs", "content": unrelated}), &c).await.expect_err("refused");
+        assert!(e.contains("already exists"), "{e}");
+        assert_eq!(std::fs::read_to_string(ws.join("other.rs")).unwrap(), old, "the file is untouched");
     }
 }

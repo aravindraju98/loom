@@ -22,6 +22,7 @@ mod platform;
 mod playwright;
 mod policy;
 mod polystore;
+mod polyvision;
 mod procjob;
 mod runtimes;
 mod sandbox;
@@ -41,6 +42,7 @@ mod util;
 mod verify;
 mod web;
 mod winfx;
+mod wrapup;
 
 use std::sync::Arc;
 use tauri::{Manager, RunEvent};
@@ -87,9 +89,14 @@ fn main() {
             runtimes::polystrata_update,
             runtimes::polystrata_install,
             runtimes::poly_inspect,
+            runtimes::poly_vision_support,
+            polyvision::poly_vision_plan,
+            polyvision::poly_add_vision,
             runtimes::poly_custom_setup,
             kvdisk::kv_disk_info,
             kvdisk::kv_disk_clear,
+            slotcache::kv_chat_clear,
+            slotcache::kv_chat_saved,
             codemap::code_defs,
             codemap::code_refs,
             agentruns::agent_runs,
@@ -104,6 +111,7 @@ fn main() {
             polystore::poly_install_start,
             polystore::poly_install_status,
             polystore::poly_install_cancel,
+            polystore::poly_engine_repair,
             winfx::window_glass,
             engine::provider_models,
             hf::hf_search,
@@ -178,8 +186,9 @@ fn main() {
             });
             // pictures a browser tool returned: kept a week, then removed
             std::thread::spawn(|| {
-                shots::sweep(7);
-                playwright::sweep_output(7);
+                let projects = store::known_projects();
+                shots::sweep(7, &projects);
+                playwright::sweep_output(7, &projects);
             });
             Ok(())
         })

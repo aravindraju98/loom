@@ -5,21 +5,21 @@ import { Icon } from "../icons";
 import { LoadDialogHost } from "../LoadDialog";
 import { confirmDialog } from "../ui/Confirm";
 import {
-  agentTouched, busy, contextUse, engine, lastUsage, openSettings, runStatus, settings, settingsOpen, unseenErrors,
+  busy, chat, chatElsewhere, contextUse, engine, lastError, lastUsage, openSettings, runStatus, settings, settingsOpen, unseenErrors,
 } from "../state";
 import { ChatPanel } from "./ChatPanel";
 import { EditorArea } from "./Editor";
 import { Explorer } from "./Explorer";
-import { FileIcon } from "./fileIcons";
 import { SettingsPage } from "./SettingsPage";
-import { active, dirty, layout, onDiskChange, openFile, openWorkspace, reviewAgentChange, setLayout, tabs, watchAgentChanges } from "./state";
+import { active, dirty, layout, onDiskChange, openFile, openWorkspace, setLayout, watchAgentChanges } from "./state";
 import { planOpenRequest } from "../state";
-import { baseName } from "./tabs";
+import { errorLine } from "../activity";
+import { WorkPanel } from "./WorkPanel";
 import { togglePalette } from "../commands";
 import { CommandPalette } from "../ui/CommandPalette";
 import { SetupCard, SetupDialog } from "../SetupGuide";
 import { MenuBar } from "../MenuBar";
-import { agentRuns, initTerminal, newTerminal, runFile, showAgentRuns, toggleTerminal } from "../terminal";
+import { activeTerm, AGENT_TAB, initTerminal, newTerminal, runFile, runningAgentRuns, showAgentRuns, termOpen, toggleTerminal } from "../terminal";
 import { TerminalPanel } from "./TerminalPanel";
 
 /** Drag handle between two columns. `side` = which column it resizes. */
@@ -67,8 +67,29 @@ function Splitter({ side }: { side: "explorer" | "chat" }) {
   );
 }
 
+function Shortcuts() {
+  return (
+    <dl class="keys">
+      <dt><kbd>Ctrl</kbd>+<kbd>P</kbd></dt><dd>Go to file</dd>
+      <dt><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd></dt><dd>Commands</dd>
+      <dt><kbd>Ctrl</kbd>+<kbd>O</kbd></dt><dd>Open folder</dd>
+      <dt><kbd>Ctrl</kbd>+<kbd>S</kbd></dt><dd>Save</dd>
+      <dt><kbd>Ctrl</kbd>+<kbd>F</kbd></dt><dd>Find in file</dd>
+      <dt><kbd>Ctrl</kbd>+<kbd>B</kbd></dt><dd>Toggle explorer</dd>
+      <dt><kbd>Ctrl</kbd>+<kbd>J</kbd></dt><dd>Toggle chat</dd>
+      <dt><kbd>Ctrl</kbd>+<kbd>L</kbd></dt><dd>Focus chat input</dd>
+      <dt><kbd>Ctrl</kbd>+<kbd>,</kbd></dt><dd>Settings</dd>
+    </dl>
+  );
+}
+
+/** With no file shown: the agent's work once the chat has some, else how to start. */
+function Center() {
+  const work = chat.value.messages.length > 0 && !chatElsewhere.value && !!settings.value?.workspace;
+  return work ? <WorkPanel shortcuts={<Shortcuts />} /> : <Welcome />;
+}
+
 function Welcome() {
-  const touched = [...agentTouched.value.entries()].filter(([, kind]) => kind !== "delete").slice(-8).reverse();
   const ws = settings.value?.workspace;
   return (
     <div class="welcome">
@@ -78,33 +99,8 @@ function Welcome() {
         <p class="hint">
           {ws ? "Pick a file in the explorer, or ask the agent in the chat. Its edits open here as diffs you can keep or revert." : "Open a folder (Ctrl+O) to start."}
         </p>
-        {touched.length > 0 && (
-          <>
-            <div class="section-title">Changed by the agent in this chat</div>
-            <ul class="welcome-list">
-              {touched.map(([p]) => (
-                <li key={p}>
-                  <button class="welcome-file" onClick={() => void reviewAgentChange(p)}>
-                    <FileIcon name={baseName(p)} size={14} />
-                    <span class="ellipsis">{ws ? p.slice(ws.length).replace(/^[\\/]/, "") : p}</span>
-                  </button>
-                </li>
-              ))}
-            </ul>
-          </>
-        )}
         <div class="section-title">Shortcuts</div>
-        <dl class="keys">
-          <dt><kbd>Ctrl</kbd>+<kbd>P</kbd></dt><dd>Go to file</dd>
-          <dt><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd></dt><dd>Commands</dd>
-          <dt><kbd>Ctrl</kbd>+<kbd>O</kbd></dt><dd>Open folder</dd>
-          <dt><kbd>Ctrl</kbd>+<kbd>S</kbd></dt><dd>Save</dd>
-          <dt><kbd>Ctrl</kbd>+<kbd>F</kbd></dt><dd>Find in file</dd>
-          <dt><kbd>Ctrl</kbd>+<kbd>B</kbd></dt><dd>Toggle explorer</dd>
-          <dt><kbd>Ctrl</kbd>+<kbd>J</kbd></dt><dd>Toggle chat</dd>
-          <dt><kbd>Ctrl</kbd>+<kbd>L</kbd></dt><dd>Focus chat input</dd>
-          <dt><kbd>Ctrl</kbd>+<kbd>,</kbd></dt><dd>Settings</dd>
-        </dl>
+        <Shortcuts />
       </div>
     </div>
   );
@@ -116,26 +112,37 @@ function StatusBar() {
   const u = lastUsage.value;
   const cache = u?.prompt_tokens && u.cache_n != null ? Math.round((u.cache_n / u.prompt_tokens) * 100) : null;
   const dirtyCount = dirty.value.size;
+  // the message box shows the model and the context: say them here only when it is out of sight
+  const boxShown = layout.value.chatOpen && !settingsOpen.value && !chatElsewhere.value;
+  // running commands: named here only when neither the chat they belong to nor the terminal's Agent runs tab shows them
+  const runs = runningAgentRuns();
+  const chatShows = layout.value.chatOpen && runs.every((r) => r.chat_id === chat.value.id);
+  const runsShown = !settingsOpen.value && (chatShows || (termOpen.value && activeTerm.value === AGENT_TAB));
   return (
     <footer class="statusbar">
-      <button class="sb-item" onClick={() => openSettings("models")} title="Models">
-        <span class={`dot ${st.state}`} />
-        {st.state === "ready" ? st.model_name || "model ready" : st.state === "loading" ? "loading model…" : st.state === "error" ? "engine error" : "no model loaded"}
-      </button>
+      {(!boxShown || st.state === "loading" || st.state === "error") && (
+        <button class="sb-item" onClick={() => openSettings("models")} title="Models">
+          <span class={`dot ${st.state}`} />
+          {st.state === "ready" ? st.model_name || "model ready" : st.state === "loading" ? "loading model…" : st.state === "error" ? "engine error" : "no model loaded"}
+        </button>
+      )}
       {busy.value && <span class="sb-item">{runStatus.value || "working…"}</span>}
-      {agentRuns.value.some((r) => r.running) && (
+      {runs.length > 0 && !runsShown && (
         <button class="sb-item" onClick={() => showAgentRuns()} title="Commands the agent is running: click to watch them">
           <span class="spinning"><Icon name="refresh" size={11} /></span>
-          {agentRuns.value.filter((r) => r.running).length} agent command{agentRuns.value.filter((r) => r.running).length === 1 ? "" : "s"}
+          {runs.length} agent command{runs.length === 1 ? "" : "s"}
         </button>
       )}
       <span class="spacer" />
       {dirtyCount > 0 && <span class="sb-item">{dirtyCount} unsaved</span>}
-      {c && <span class="sb-item" title="Prompt tokens of the last turn / context window">ctx {Math.round(c.used / 100) / 10}k / {Math.round(c.ctx / 1000)}k</span>}
+      {c && !boxShown && <span class="sb-item" title="Prompt tokens of the last turn / context window">ctx {Math.round(c.used / 100) / 10}k / {Math.round(c.ctx / 1000)}k</span>}
       {cache != null && <span class="sb-item" title="Prompt reused from the KV cache on the last turn">cache {cache}%</span>}
       {u?.tok_s ? <span class="sb-item">{u.tok_s.toFixed(1)} tok/s</span> : null}
       {unseenErrors.value > 0 && (
-        <button class="sb-item sb-error" onClick={() => openSettings("logs")} title="Open logs">⚠ {unseenErrors.value} error{unseenErrors.value === 1 ? "" : "s"}</button>
+        <button class="sb-item sb-error" onClick={() => openSettings("logs")} title={`${lastError.value?.msg ?? ""}\nOpen the logs`}>
+          ⚠ <span class="ellipsis">{lastError.value ? errorLine(lastError.value) : "Error"}</span>
+          {unseenErrors.value > 1 && <span class="sb-more">+{unseenErrors.value - 1} more</span>}
+        </button>
       )}
     </footer>
   );
@@ -345,7 +352,7 @@ export function Workbench() {
             {L.explorerOpen && <Explorer />}
             {L.explorerOpen && <Splitter side="explorer" />}
             <div class="wb-center">
-              <EditorArea welcome={tabs.value.length === 0 ? <Welcome /> : null} />
+              <EditorArea welcome={<Center />} />
               <TerminalPanel />
             </div>
             {L.chatOpen && <Splitter side="chat" />}

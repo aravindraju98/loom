@@ -96,7 +96,8 @@ async function load(path: string): Promise<void> {
 }
 
 /** Open a file in the editor. Single click = preview tab; `pin` keeps it open. */
-export async function openFile(path: string, pin = false) {
+/** `behind`: only add the tab; the one shown stays. */
+export async function openFile(path: string, pin = false, behind = false) {
   const existing = findOpen(path);
   const p = existing ?? path;
   tabs.value = openTab(tabs.value, p, !pin, (x) => dirty.value.has(x));
@@ -105,7 +106,7 @@ export async function openFile(path: string, pin = false) {
   const next: Record<string, FileMeta> = {};
   for (const [kk, v] of Object.entries(files.value)) if (keep.has(kk)) next[kk] = v;
   files.value = next;
-  active.value = p;
+  if (!behind) active.value = p;
   if (!files.value[p]) await load(p);
 }
 
@@ -235,7 +236,7 @@ function absPath(rel: string): string {
 }
 
 /** Show the agent's change to `rel` as a diff against how the file was before this request. */
-export async function reviewAgentChange(rel: string) {
+export async function reviewAgentChange(rel: string, behind = false) {
   const abs = absPath(rel);
   const ms = chat.value.messages;
   let lastUser = 0;
@@ -249,7 +250,7 @@ export async function reviewAgentChange(rel: string) {
     }
   }
   const ids = checkpointIdsFrom(lastUser);
-  await openFile(abs, true);
+  await openFile(abs, true, behind);
   const p = findOpen(abs) ?? abs;
   try {
     const base = await api.checkpointFileBase(chat.value.id, ids, p);
@@ -317,7 +318,7 @@ export function watchAgentChanges() {
     seen.count = c.messages.length;
     for (const m of fresh) {
       const ch = m.role === "tool" && m.ui?.ok !== false ? m.ui?.change : undefined;
-      if (ch && ch.kind !== "delete" && ch.kind !== "move") void reviewAgentChange(ch.path);
+      if (ch && ch.kind !== "delete" && ch.kind !== "move") void reviewAgentChange(ch.path, active.peek() === null); // the Agent view stays in front
     }
   });
 }

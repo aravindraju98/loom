@@ -83,6 +83,17 @@ export interface Settings {
 
 export type Theme = "glass" | "liquid" | "graphite" | "classic" | "light" | "dusk" | "mist" | "hearth" | "paper" | "system" | "system-soft-cool" | "system-soft-warm";
 
+/** A chat's saved prompt cache: what made it, and whether the loaded model can use it (slotcache.rs). */
+export interface SavedCache {
+  model_id: string;
+  model_name: string;
+  engine: string;
+  ctx: number;
+  config: LoadConfig;
+  tokens: number;
+  reusable: boolean;
+}
+
 /** Load options for one model (LM Studio style). Unset = use the global setting. */
 export interface LoadConfig {
   ctx?: number;
@@ -168,6 +179,12 @@ export interface ModelEntry {
   engine: "polystrata" | "llama";
   auto_engine: "polystrata" | "llama";
   profile: string | null;
+  /** PolyStrata: the KV format used when none is chosen */
+  poly_kv?: string;
+  /** PolyStrata: which of its two engines runs this model ("" = no profile); most load options are strata-poly's only */
+  poly_engine?: "strata-poly" | "strata" | "";
+  /** PolyStrata pictures: "has" (the profile reads them), "can" (Add image input works for it), or "" */
+  poly_vision?: "has" | "can" | "";
   /** attention shape from the GGUF header (0 = unknown), for the KV cache estimate */
   kv?: KvShape;
   /** MoE: experts per layer and used per token (0 = dense / unknown) */
@@ -212,6 +229,24 @@ export interface PolyCatalog {
   this_pc?: { ram_gb?: number; gpus?: { name: string; vram_gb: number; vendor?: string }[] };
 }
 export interface PolyInstallArgs { family: string; model: string; context?: number; vision?: string; data_dir?: string; gguf_dir?: string; drafter?: "mtp" | "dflash2"; mtp?: "on" | "off" }
+export interface VisionPlan {
+  can_add: boolean;
+  has_vision: boolean;
+  arch: string;
+  reason: string;
+  mmproj_gb: number;
+  mmproj_present: boolean;
+  reader_present: boolean;
+  can_build: boolean;
+}
+
+export interface PolyVision {
+  available: boolean;
+  backend: string;
+  /** in words: what the engine has, or why pictures stay off */
+  reason: string;
+}
+
 export interface PolyInspect {
   supported: boolean;
   verdict: string;
@@ -230,6 +265,8 @@ export interface PolyJob {
   download?: { file: string; done_gb: number; total_gb: number; percent: number };
   parts?: { kind: string; name: string; done_gb: number; total_gb: number; state: string }[];
   label?: string; phase?: string; result: string; error?: string; exit_code?: number; last_lines?: string[];
+  /** Harness is installing the engine itself, between two runs of PolyStrata's setup */
+  fixing?: boolean;
 }
 export interface PolyRelease { tag: string; published: string; url: string }
 export interface RuntimeProgress {
@@ -305,6 +342,8 @@ export interface Msg {
     approval?: { mode: "auto" | "step" | "build"; title?: string; path?: string; rel?: string };
     /** user messages sent while the model was working (steering it mid-run) */
     nudge?: boolean;
+    /** user messages that start with "/name": the skill the model is told to load first */
+    skill?: string;
     /** notes the app adds for the model: "instructions" (project instructions changed), "bg" (a background task ended) */
     notice?: "instructions" | "bg" | string;
     /** the file a notice is about */
@@ -371,7 +410,7 @@ export interface ShellPreview {
   command: string;
   /** matches a built-in destructive pattern: always asks */
   dangerous: boolean;
-  /** suggested allow-list prefix, e.g. "git status" */
+  /** suggested allow-list entries, one per line, e.g. "git status"; empty when none would help */
   prefix: string;
 }
 
@@ -391,6 +430,8 @@ export interface Chat {
   messages: Msg[];
   /** the folder the chat belongs to (its chats are kept in <folder>\.harness\chats); empty: none yet, or the app's own */
   workspace?: string;
+  /** this chat's prompt cache on disk: "on", "off", or missing to follow Settings → Server */
+  kv_cache?: "on" | "off";
   /** conversation tails replaced by restoring or editing an earlier message */
   branches?: Branch[];
 }
@@ -470,6 +511,8 @@ export interface RunArgs {
   /** "plan": read-only tools, the plan is saved for approval */
   mode?: "plan" | "ask";
   run_mode?: RunMode;
+  /** this chat's prompt cache on disk ("on", "off"); missing follows the setting */
+  kv_cache?: "on" | "off";
 }
 
 /** Commands in Agent mode, as in Cursor: ask every time, run the allow list, or run everything. */
@@ -632,9 +675,16 @@ export const api = {
   polystrataUpdate: (dir: string, tag: string) => invoke<void>("polystrata_update", { dir, tag }),
   polystrataInstall: (dir: string, tag: string) => invoke<void>("polystrata_install", { dir, tag }),
   polyInspect: (dir: string, model: string) => invoke<PolyInspect>("poly_inspect", { dir, model }),
-  polyCustomSetup: (dir: string, model: string) => invoke<void>("poly_custom_setup", { dir, model }),
+  /** vision: "yes" asks setup for the CPU image reader (only sent when the engine has one), "no" for text only */
+  polyCustomSetup: (dir: string, model: string, vision?: "yes" | "no") => invoke<void>("poly_custom_setup", { dir, model, vision }),
+  /** can this PolyStrata read pictures (on the CPU)? */
+  polyVisionPlan: (dir: string, model: string) => invoke<VisionPlan>("poly_vision_plan", { dir, model }),
+  polyAddVision: (dir: string, model: string) => invoke<void>("poly_add_vision", { dir, model }),
+  polyVisionSupport: (dir: string) => invoke<PolyVision>("poly_vision_support", { dir }),
   kvDiskInfo: () => invoke<KvDiskInfo>("kv_disk_info"),
   kvDiskClear: () => invoke<number>("kv_disk_clear"),
+  /** delete the saved prompt cache of one chat */
+  kvChatClear: (id: string) => invoke<void>("kv_chat_clear", { id }),
   codeDefs: (name: string) => invoke<CodeLoc[]>("code_defs", { name }),
   codeRefs: (name: string) => invoke<CodeLoc[]>("code_refs", { name }),
   agentRuns: () => invoke<AgentRun[]>("agent_runs"),
@@ -653,6 +703,8 @@ export const api = {
   polyInstallPlan: (dir: string, args: PolyInstallArgs) => invoke<{ summary: string; plan: PolyPlan }>("poly_install_plan", { dir, args }),
   polyInstallStart: (dir: string, args: PolyInstallArgs) => invoke<{ summary: string }>("poly_install_start", { dir, args }),
   polyInstallStatus: (dir: string) => invoke<{ install: PolyJob | null; summary: string }>("poly_install_status", { dir }),
+  /** true = PolyStrata's engine is now in place: start the install again */
+  polyEngineRepair: (dir: string) => invoke<boolean>("poly_engine_repair", { dir }),
   polyInstallCancel: (dir: string) => invoke<{ summary: string }>("poly_install_cancel", { dir }),
   engineUnload: () => invoke<void>("engine_unload"),
   hfSearch: (query: string) => invoke<HfModel[]>("hf_search", { query }),
@@ -668,7 +720,8 @@ export const api = {
   bgTake: (chatId: string) => invoke<Msg[]>("bg_take", { chatId }),
   agentCancel: (runId: string) => invoke<void>("agent_cancel", { runId }),
   /** a note for a running run, read before its next step; rejects when the run has ended */
-  agentNudge: (runId: string, text: string) => invoke<void>("agent_nudge", { runId, text }),
+  kvChatSaved: (id: string) => invoke<SavedCache | null>("kv_chat_saved", { id }),
+  agentNudge: (runId: string, text: string, skill: string | null = null) => invoke<void>("agent_nudge", { runId, text, skill }),
   /** the answer to a question the model asked with ask_user */
   askReply: (callId: string, answer: string) => invoke<void>("ask_reply", { callId, answer }),
   permissionReply: (callId: string, chatId: string, tool: string, allow: boolean, scope: PermScope, workspace: string, prefix?: string) =>

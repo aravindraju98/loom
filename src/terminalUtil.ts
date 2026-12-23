@@ -58,5 +58,33 @@ export function npmScripts(text: string): string[] {
   }
 }
 
+/** Commands remembered for Up and Down. */
+export const MAX_HISTORY = 200;
+
+/** Add a command to a history (oldest first); blank lines and a repeat of the last one are left out. */
+export function addCommand(history: string[], line: string): string[] {
+  return line.trim() && history[history.length - 1] !== line ? [...history, line].slice(-MAX_HISTORY) : history;
+}
+
+/** Commands that seem to hold a password or key are not written to disk (PowerShell's own history leaves them out too). */
+export const looksSecret = (line: string) => /password|passwd|asplaintext|token|api[-_]?key|secret|bearer/i.test(line);
+
+/** A saved history, or an empty one when the text is not that. */
+export function parseHistory(text: string | null): string[] {
+  try {
+    const v: unknown = JSON.parse(text ?? "[]");
+    return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string").slice(-MAX_HISTORY) : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Where Up (-1) or Down (1) goes from `at` in a history of `n`; -1 is the line being typed, below the newest command. */
+export function walkHistory(at: number, dir: -1 | 1, n: number): number {
+  if (n === 0) return -1;
+  if (dir < 0) return at < 0 ? n - 1 : Math.max(0, at - 1);
+  return at < 0 || at + 1 >= n ? -1 : at + 1;
+}
+
 /** Is this the PowerShell the Windows build starts? (the shell name the backend reports) */
 export const isPowerShell = (shell: string) => shell === "PowerShell";

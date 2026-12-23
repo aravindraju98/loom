@@ -76,6 +76,11 @@ fn all_chat_dirs() -> Vec<(String, PathBuf)> {
     out
 }
 
+/// The project folders the app knows (the open one and the recent ones) that have chats.
+pub fn known_projects() -> Vec<PathBuf> {
+    all_chat_dirs().into_iter().filter(|(f, _)| !f.is_empty()).map(|(f, _)| PathBuf::from(f)).collect()
+}
+
 /// The store holding chat `id`: `folder` first when given ("" is the app's own), then every other store.
 fn find_chat_dir(id: &str, folder: Option<&str>) -> Option<PathBuf> {
     let id = safe_id(id).ok()?;
@@ -751,12 +756,17 @@ pub fn save_text_file(path: String, text: String) -> Result<(), String> {
 
 #[tauri::command]
 pub fn chat_delete(id: String, folder: Option<String>) -> Result<(), String> {
+    let mut project = PathBuf::new();
     if let Some(dir) = find_chat_dir(&id, folder.as_deref()) {
         delete_chat_in(&dir, &id)?;
+        // <project>\.harness\chats
+        if let Some(h) = dir.parent().filter(|h| h.file_name().is_some_and(|n| n == ".harness")) {
+            project = h.parent().unwrap_or(Path::new("")).to_path_buf();
+        }
     }
     crate::checkpoint::delete_chat(&id);
     crate::frames::delete_chat(&id);
-    crate::shots::delete_chat(&id);
+    crate::shots::delete_chat(&project, &id);
     crate::slotcache::delete_chat(&id);
     Ok(())
 }
@@ -926,14 +936,14 @@ mod tests {
     #[test]
     fn a_chat_is_placed_in_the_folder_its_paths_are_in() {
         let chat = json!({"messages": [
-            {"role": "assistant", "tool_calls": [{"function": {"name": "read_file", "arguments": "{\"path\": \"D:\\\\Github\\\\APP DEMO\\\\index.html\"}"}}]},
-            {"role": "tool", "ui": {"change": {"path": "D:\\Github\\APP DEMO\\style.css"}}},
-            {"role": "tool", "ui": {"plan_doc": {"path": "d:/github/app demo/.harness/plans/01-plan.md"}}},
+            {"role": "assistant", "tool_calls": [{"function": {"name": "read_file", "arguments": "{\"path\": \"D:\\\\Projects\\\\MY SITE\\\\index.html\"}"}}]},
+            {"role": "tool", "ui": {"change": {"path": "D:\\Projects\\MY SITE\\style.css"}}},
+            {"role": "tool", "ui": {"plan_doc": {"path": "d:/projects/my site/.harness/plans/01-plan.md"}}},
             {"role": "tool", "ui": {"change": {"path": "D:\\Other\\x.py"}}},
         ]});
-        let folders = vec![r"D:\Other".to_string(), r"D:\Github\APP DEMO\".to_string(), r"D:\Github\APP".to_string()];
-        // the folder most paths are in; a folder whose name only starts the same ("APP") is not it
-        assert_eq!(infer_chat_folder(&chat, &folders).as_deref(), Some(r"D:\Github\APP DEMO"));
+        let folders = vec![r"D:\Other".to_string(), r"D:\Projects\MY SITE\".to_string(), r"D:\Projects\MY".to_string()];
+        // the folder most paths are in; a folder whose name only starts the same ("MY") is not it
+        assert_eq!(infer_chat_folder(&chat, &folders).as_deref(), Some(r"D:\Projects\MY SITE"));
         assert_eq!(infer_chat_folder(&json!({"messages": [{"role": "user", "content": "hi"}]}), &folders), None);
         assert!(same_folder(r"D:\A\", "d:/a") && !same_folder("", ""));
     }

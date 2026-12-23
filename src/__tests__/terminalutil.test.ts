@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { appendOut, cleanOutput, npmScripts, promptFor, quoteArg, runCommand } from "../terminalUtil";
+import { addCommand, appendOut, cleanOutput, looksSecret, npmScripts, parseHistory, promptFor, quoteArg, runCommand, walkHistory } from "../terminalUtil";
 
 describe("terminal output", () => {
   it("drops colour codes and carriage returns", () => {
@@ -19,6 +19,32 @@ describe("terminal output", () => {
     expect(promptFor("PowerShell", "C:\\work")).toBe("PS C:\\work> ");
     expect(promptFor("bash", "/home/me/proj")).toBe("proj $ ");
     expect(promptFor("bash", "/")).toBe("/ $ ");
+  });
+});
+
+describe("the command history", () => {
+  it("walks up to the oldest command and back down to the line being typed", () => {
+    expect(walkHistory(-1, -1, 2)).toBe(1);
+    expect(walkHistory(1, -1, 2)).toBe(0);
+    expect(walkHistory(0, -1, 2)).toBe(0);
+    expect(walkHistory(0, 1, 2)).toBe(1);
+    expect(walkHistory(1, 1, 2)).toBe(-1);
+    expect(walkHistory(-1, 1, 2)).toBe(-1);
+    expect(walkHistory(-1, -1, 0)).toBe(-1);
+  });
+
+  it("leaves out blanks and repeats, and survives a broken save", () => {
+    expect(addCommand(["dir"], "dir")).toEqual(["dir"]);
+    expect(addCommand(["dir"], "  ")).toEqual(["dir"]);
+    expect(addCommand(["dir"], "git status")).toEqual(["dir", "git status"]);
+    expect(parseHistory('["a",1,"b"]')).toEqual(["a", "b"]);
+    expect(parseHistory("nonsense")).toEqual([]);
+    expect(parseHistory(null)).toEqual([]);
+  });
+
+  it("knows commands that hold a secret", () => {
+    expect(looksSecret("$env:API_KEY='x'")).toBe(true);
+    expect(looksSecret("npm run build")).toBe(false);
   });
 });
 

@@ -1,8 +1,10 @@
 import { signal, computed, effect } from "@preact/signals";
 import { api, onAgentEvent, onBgTask, onEvent, onHfProgress, onLogBatch } from "./api";
 import type { BgTask, HfProgress, LoadConfig, Chat, ChatSummary, EngineStatus, FileChange, LogEntry, McpServer, ModelEntry, Msg, PermPreview, PermScope, RunMode, Settings, ShellPreview, AgentEvent, Usage } from "./api";
-import { polyRamWarning } from "./memfit";
+import { sumChanges, type FileSum } from "./activity";
+import { contextTooBig, loadChoices, polyRamWarning } from "./memfit";
 import { isImageFile, MAX_FILE_BYTES, MAX_IMAGES, readImageFile } from "./images";
+import { skillIn, withoutCommand } from "./skillCommand";
 import { approvesPlan, asksForChanges, wantsPlan } from "./planIntent";
 import { confirmDialog } from "./ui/Confirm";
 import { loadThinking, saveThinking, type Thinking, thinkingExtra } from "./reasoningEffort";
@@ -15,6 +17,8 @@ const LOG_CAP = 4000;
 export const logs = signal<LogEntry[]>([]);
 /** errors logged while the Logs tab was not open */
 export const unseenErrors = signal(0);
+/** the newest of them, for the bottom bar */
+export const lastError = signal<LogEntry | null>(null);
 /** run to show in the Logs panel's run inspector */
 export const inspectRun = signal<string | null>(null);
 
@@ -25,7 +29,11 @@ function addLogs(batch: LogEntry[]) {
   if (fresh.length === 0) return;
   const next = logs.value.concat(fresh);
   logs.value = next.length > LOG_CAP ? next.slice(next.length - LOG_CAP) : next;
-  if (!(settingsOpen.value && settingsSection.value === "logs")) unseenErrors.value += fresh.filter((e) => e.level === "error").length;
+  const errors = fresh.filter((e) => e.level === "error");
+  if (errors.length && !(settingsOpen.value && settingsSection.value === "logs")) {
+    unseenErrors.value += errors.length;
+    lastError.value = errors[errors.length - 1];
+  }
 }
 
 /* ---------- notifications ---------- */
@@ -201,7 +209,7 @@ export const currentPlan = computed(() => {
   for (let i = ms.length - 1; i >= 0; i--) {
     const p = ms[i].ui?.plan;
     if (p) return p;
-    if (ms[i].role === "user") return null; // plans belong to the latest request only
+    if (ms[i].role === "user" && !ms[i].ui?.nudge) return null; // plans belong to the latest request only
   }
   return null;
 });
@@ -361,6 +369,23 @@ export async function refreshEngine() {
   engine.value = await api.engineStatus();
 }
 
+/**
+ * This chat's prompt cache on disk: "follow" (what Settings → Server says), "on" or "off". It is kept with the chat.
+ * Turning it off deletes what was saved of this chat, so nothing of it stays on disk.
+ */
+export async function setChatKvCache(mode: "follow" | "on" | "off") {
+  const next = mode === "follow" ? undefined : mode;
+  chat.value = { ...chat.value, kv_cache: next };
+  if (chat.value.messages.length) await persist();
+  if (mode === "off") {
+    try {
+      await api.kvChatClear(chat.value.id);
+    } catch {
+      /* nothing was saved */
+    }
+  }
+}
+
 /** Show the chats of every folder in the chat list, not only the open folder's. */
 export const showAllChats = signal(false);
 
@@ -391,17 +416,37 @@ export async function refreshMcp() {
 export async function loadModel(id: string, eng?: string, cfg?: LoadConfig) {
   loadError.value = "";
   const m = models.value.find((x) => x.id === id);
-  if ((eng ?? m?.engine) === "polystrata" && m) {
+  if (m) {
+    const engineName = eng ?? m.engine;
+    const poly = engineName === "polystrata";
+    const s = settings.value;
+    const used = cfg ?? s?.model_configs?.[id];
+    const mem = await api.memInfo().catch(() => null);
+    // a context that doesn't fit can take the whole PC down with it: ask first (every way of loading comes here)
+    const { ctx, typeK, typeV } = s ? loadChoices(m, engineName, used ?? {}, s) : { ctx: 0, typeK: "", typeV: "" };
+    const big = contextTooBig(engineName, m.size_bytes, m.kv, ctx, typeK, typeV, mem);
+    if (big) {
+      const gb = (n: number) => `${(n / 2 ** 30).toFixed(1)} GB`;
+      const ok = await confirmDialog({
+        title: "This context won't fit in memory",
+        body: `${m.name} with a context of ${ctx.toLocaleString()} tokens needs about ${gb(big.need)} of ${poly ? "VRAM" : "memory"}, but ${gb(big.free)} is free. `
+          + (big.maxCtx ? `The largest context that should fit is about ${big.maxCtx.toLocaleString()}. ` : "No context size fits: close other apps or pick a smaller model. ")
+          + "Loading it anyway can freeze or crash the PC.",
+        confirm: "Load anyway",
+        danger: true,
+      });
+      if (!ok) return;
+    }
     // PolyStrata keeps the experts that don't fit in VRAM in RAM; short of RAM, it reads them from the disk
-    void api.memInfo().then((mem) => {
-      const warn = polyRamWarning(m.size_bytes, null, mem);
-      if (warn) toast(warn, "info");
-    }).catch(() => {});
+    const warn = poly ? polyRamWarning(m.size_bytes, null, mem) : null;
+    if (warn) toast(warn, "info");
   }
   try {
     await api.engineLoad(id, eng, cfg);
   } catch (e) {
     loadError.value = String(e);
+    // the Models panel shows it too, but a load can start from the chat, a menu or the command list
+    if (loadError.value !== "load cancelled") toast(`The model was not loaded: ${loadError.value}`, "error");
   } finally {
     await refreshEngine();
   }
@@ -577,6 +622,31 @@ function pushMsg(m: Msg) {
   chat.value = { ...chat.value, messages: [...chat.value.messages, m], updated: Date.now() };
 }
 
+/** The skill picked with "/name" at the start of the message, when it can be used here. */
+async function pickedSkill(text: string): Promise<string | null> {
+  const ws = settings.value?.workspace;
+  if (!text.trimStart().startsWith("/") || !ws || !useTools.value) return null;
+  try {
+    return skillIn(text, (await api.skillsList(ws)).filter((s) => s.enabled).map((s) => s.name));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * A message that starts with a skill needs tools and an open folder: the model loads the skill with a tool.
+ * Says what is missing and returns false when the message should stay unsent.
+ */
+export async function guardSkill(text: string): Promise<boolean> {
+  const ws = settings.value?.workspace;
+  if (!text.trimStart().startsWith("/") || (ws && useTools.value)) return true;
+  const all = await api.skillsList(ws ?? "").catch(() => []);
+  const name = skillIn(text, all.filter((s) => s.enabled).map((s) => s.name));
+  if (!name) return true;
+  toast(ws ? `Turn on Tools (the wrench) to use the skill ${name}.` : `Open a folder in the Files tab to use the skill ${name}.`, "error");
+  return false;
+}
+
 /** `ui` adds display hints to the message (e.g. that it approves a plan); the model sees only the text. */
 export async function send(text: string, ui?: Msg["ui"]) {
   const s = settings.value;
@@ -590,6 +660,7 @@ export async function send(text: string, ui?: Msg["ui"]) {
     toast(NO_VISION, "error");
     return;
   }
+  const skill = await pickedSkill(text);
   let body = text.trim();
   const atts = attachments.value;
   if (atts.length) {
@@ -607,14 +678,14 @@ export async function send(text: string, ui?: Msg["ui"]) {
   }
   // a plan is waiting: "build it" is the Build button; anything else is about the plan (see startRun)
   const waiting = pendingPlan.value;
-  if (waiting && !ui?.approval && !ui?.nudge && !atts.length && !imgs.length && approvesPlan(text)) {
+  if (waiting && !ui?.approval && !ui?.nudge && !skill && !atts.length && !imgs.length && approvesPlan(text)) {
     await approvePlanDoc();
     return;
   }
   const first = chat.value.messages.length === 0;
   const checkpoint_id = uid();
   paused.value = null;
-  pushMsg({ role: "user", content: body, ui: { ...ui, checkpoint_id, ...(atts.length ? { attachments: atts } : {}), ...(imgs.length ? { images: imgs } : {}) } });
+  pushMsg({ role: "user", content: body, ui: { ...ui, checkpoint_id, ...(skill ? { skill } : {}), ...(atts.length ? { attachments: atts } : {}), ...(imgs.length ? { images: imgs } : {}) } });
   if (first) chat.value = { ...chat.value, title: text.trim().slice(0, 48) || "Picture" };
   attachments.value = [];
   imageAttachments.value = [];
@@ -627,7 +698,7 @@ export async function send(text: string, ui?: Msg["ui"]) {
  * Returns false when the message should stay unsent (the user kept Ask mode); the caller keeps the text in the box.
  */
 export async function guardAskMode(text: string): Promise<boolean> {
-  if (agentMode.value !== "ask" || !asksForChanges(text)) return true;
+  if (agentMode.value !== "ask" || !asksForChanges(withoutCommand(text))) return true;
   const ok = await confirmDialog({
     title: "Switch to Agent mode?",
     body: "Ask mode only reads and explains; it can't change files or run commands. Switch to Agent mode to make this change?",
@@ -653,7 +724,7 @@ async function startRun(text: string, checkpoint_id: string, detectPlan = true, 
   asking.value = null;
   planReady.value = null;
   // asking for a plan makes a plan, whichever mode is selected (Ask included); Build leaves Plan mode
-  if (revise || (detectPlan && wantsPlan(text))) setAgentMode("plan");
+  if (revise || (detectPlan && wantsPlan(withoutCommand(text)))) setAgentMode("plan");
   runMode = agentMode.value;
   runStatus.value = runMode === "plan" ? "Planning…" : "Reading prompt…";
   const commands = autoRun.value;
@@ -668,6 +739,7 @@ async function startRun(text: string, checkpoint_id: string, detectPlan = true, 
       max_turns: s.max_turns,
       auto_approve: runMode === "agent" && commands === "auto",
       run_mode: commands,
+      kv_cache: chat.value.kv_cache,
       mode: runMode === "agent" ? undefined : runMode,
       use_tools: useTools.value,
       checkpoint_id,
@@ -752,7 +824,7 @@ export async function nudge(text: string): Promise<boolean> {
     return true;
   }
   try {
-    await api.agentNudge(id, t);
+    await api.agentNudge(id, t, await pickedSkill(t));
     toast("Noted. The model reads it before its next step.", "info");
     return true;
   } catch (e) {
@@ -762,21 +834,12 @@ export async function nudge(text: string): Promise<boolean> {
 }
 
 /** Files the agent changed while answering the latest request (nudges belong to it), newest change last. */
-export interface RunChange { path: string; kind: FileChange["kind"]; added: number; removed: number }
+export type RunChange = FileSum;
 export const lastRunChanges = computed((): { index: number; files: RunChange[] } => {
   const ms = chat.value.messages;
   let index = -1;
   for (let i = ms.length - 1; i >= 0; i--) if (ms[i].role === "user" && !ms[i].ui?.nudge) { index = i; break; }
-  const by = new Map<string, RunChange>();
-  for (const m of ms.slice(index + 1)) {
-    const c = m.role === "tool" && m.ui?.ok !== false ? m.ui?.change : undefined;
-    if (!c) continue;
-    const path = c.kind === "move" ? c.path.split(" → ").pop()! : c.path;
-    const prev = by.get(path.toLowerCase());
-    by.delete(path.toLowerCase());
-    by.set(path.toLowerCase(), { path, kind: prev?.kind === "create" ? "create" : c.kind, added: (prev?.added ?? 0) + (c.added ?? 0), removed: (prev?.removed ?? 0) + (c.removed ?? 0) });
-  }
-  return { index, files: [...by.values()] };
+  return { index, files: sumChanges(ms.slice(index + 1)) };
 });
 
 /* ---------- telling you when a run needs you ---------- */
@@ -864,7 +927,7 @@ export async function answerPermission(allow: boolean, scope: PermScope = "once"
     await api.permissionReply(p.call_id, chat.value.id, p.name, allow, scope, settings.value?.workspace ?? "", prefix);
     if (allow && (scope === "workspace" || scope === "prefix")) {
       await refreshSettings();
-      toast(scope === "prefix" ? `"${prefix}" commands will run without asking. Change this in Settings.` : `${p.name} is now trusted in this workspace. Change this in Settings.`, "info");
+      toast(scope === "prefix" ? `"${prefix?.split("\n").join(", ")}" commands will run without asking. Change this in Settings.` : `${p.name} is now trusted in this workspace. Change this in Settings.`, "info");
     }
   } catch (e) {
     toast(errText(e), "error");

@@ -202,7 +202,8 @@ fn resolve_command(command: &str) -> PathBuf {
 
 fn spawn_stdio(name: &str, cfg: &Value) -> Result<Conn, String> {
     let command = cfg["command"].as_str().ok_or("missing 'command'")?;
-    let args: Vec<String> = cfg["args"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+    let mut args: Vec<String> = cfg["args"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+    crate::playwright::cache_off(&mut args, &crate::store::data_dir().join("browser"));
     let exe = resolve_command(command);
     let mut cmd = Command::new(&exe);
     cmd.args(&args);
@@ -343,6 +344,10 @@ pub struct Mcp {
     /// one start at a time, so two calls do not start the same server twice
     start_gate: tokio::sync::Mutex<()>,
     app: Mutex<Option<AppHandle>>,
+    /// the project of the run that calls now ("" for none)
+    project: Mutex<String>,
+    /// servers started for one project (the browser): its folder
+    homes: Mutex<HashMap<String, String>>,
 }
 
 /// Counts a call as running (and as use) until it ends.
@@ -659,6 +664,18 @@ impl Mcp {
         self.status.lk().iter().find(|s| s.name == server)?.tools.iter().find(|t| t.name == tool).cloned()
     }
 
+    /// The project the next calls are for. A browser started for another project is stopped, so that it starts again with
+    /// this one's folder (not while a call is running in it).
+    pub async fn use_project(&self, ws: &str) {
+        *self.project.lk() = ws.trim().to_string();
+        let other: Vec<String> = self.homes.lk().iter().filter(|(_, h)| h.as_str() != ws.trim()).map(|(n, _)| n.clone()).collect();
+        for n in other {
+            if self.inflight.lk().get(&n).copied().unwrap_or(0) == 0 {
+                let _ = self.stop(&n).await;
+            }
+        }
+    }
+
     /// Start a lazy server if it is not running: spawn it, shake hands, list its tools. Safe to call from several places at once.
     pub async fn ensure_started(&self, name: &str) -> Result<(), String> {
         if self.conns.lock().await.contains_key(name) {
@@ -670,7 +687,7 @@ impl Mcp {
             self.touch(name);
             return Ok(());
         }
-        let cfg = {
+        let mut cfg = {
             let lz = self.lazy_cfg.lk();
             match lz.get(name) {
                 Some(c) => c.clone(),
@@ -683,6 +700,8 @@ impl Mcp {
                 }
             }
         };
+        let project = self.project.lk().clone();
+        let home = crate::playwright::in_project(&mut cfg, Path::new(&project), &crate::store::data_dir().join("browser"));
         let gen = self.generation.load(Ordering::SeqCst);
         self.set_status(name, |s| {
             s.state = "connecting".into();
@@ -718,6 +737,11 @@ impl Mcp {
                 crate::log::info(&format!("mcp:{name}"), &format!("started, {} tools", tools.len()));
                 let pid = pid_of(&conn);
                 self.conns.lock().await.insert(name.to_string(), conn);
+                if home {
+                    self.homes.lk().insert(name.to_string(), project);
+                } else {
+                    self.homes.lk().remove(name);
+                }
                 self.touch(name);
                 self.set_status(name, |s| {
                     s.state = "ready".into();
@@ -745,6 +769,7 @@ impl Mcp {
         if !self.lazy_cfg.lk().contains_key(name) {
             return Err(format!("'{name}' is not an optional tool server"));
         }
+        self.homes.lk().remove(name);
         if let Some(c) = self.conns.lock().await.remove(name) {
             kill_conn(&c);
             crate::log::info(&format!("mcp:{name}"), "stopped");
@@ -834,11 +859,14 @@ impl Mcp {
     /// `mcp_call`: call a tool of a lazy server (started if needed). The server judges the arguments (a schema can list an
     /// argument as required that the server has a default for); when it refuses a call that left out required ones, its
     /// error is given with the tool's arguments.
-    pub async fn call_lazy(&self, server: &str, tool: &str, args: Value) -> Result<CallOut, String> {
+    pub async fn call_lazy(&self, server: &str, tool: &str, mut args: Value) -> Result<CallOut, String> {
         self.ensure_started(server).await?;
         let info = self.tool(server, tool).ok_or_else(|| format!("{server} has no tool '{tool}'. Use discover_tools to see its tools."))?;
         if !args.is_object() {
             return Err("arguments must be a JSON object".into());
+        }
+        if self.homes.lk().contains_key(server) {
+            crate::playwright::file_beside_the_others(&mut args);
         }
         let missing = missing_required(&info.schema, &args);
         let conn = self.conns.lock().await.get(server).cloned().ok_or("MCP server not connected")?;
@@ -1275,5 +1303,92 @@ for line in sys.stdin:
             assert!(gone(k).await, "process {k} must not outlive shutdown");
         }
         println!("shutdown: everything gone");
+    }
+
+    /// A changed stylesheet must reach the page although the server says it may be kept for an hour. By hand, as above:
+    /// `cargo test live_browser_cache -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore]
+    async fn live_browser_cache_is_off() {
+        const SERVER: &str = "
+import http.server
+n = 0
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        global n
+        css = self.path == '/s.css'
+        n += css
+        body = ('h1{width:%dpx}' % (100 * n)) if css else '<!doctype html><link rel=stylesheet href=/s.css><h1>x</h1>'
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/css' if css else 'text/html')
+        self.send_header('Cache-Control', 'max-age=3600')
+        self.end_headers()
+        self.wfile.write(body.encode())
+    def log_message(self, *a): pass
+http.server.ThreadingHTTPServer(('127.0.0.1', 8766), H).serve_forever()
+";
+        let dir = std::env::temp_dir().join(format!("harness_live_cache_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        struct Web(std::process::Child);
+        impl Drop for Web {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+            }
+        }
+        let _web = Web(std::process::Command::new("python.exe").args(["-c", SERVER]).spawn().unwrap());
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let cfg = crate::playwright::preset(true, true, crate::playwright::detect_browser().as_ref(), &dir);
+        let conn = spawn_stdio("playwright", &cfg).unwrap();
+        handshake(&conn).await.unwrap();
+        let mut widths = vec![];
+        for page in ["/", "/?v=2"] {
+            let url = format!("http://127.0.0.1:8766{page}");
+            conn.request("tools/call", json!({"name": "browser_navigate", "arguments": {"url": url}})).await.unwrap();
+            let js = "() => 'w' + document.querySelector('h1').offsetWidth";
+            let r = conn.request("tools/call", json!({"name": "browser_evaluate", "arguments": {"function": js}})).await.unwrap();
+            widths.push(r["content"][0]["text"].as_str().unwrap_or("").lines().nth(1).unwrap_or("").to_string());
+        }
+        println!("widths: {widths:?}");
+        if let Transport::Stdio { pid, .. } = &conn.t {
+            crate::platform::kill_tree(*pid);
+        }
+        assert_eq!(widths, ["\"w100\"", "\"w200\""], "the second page load must fetch the stylesheet again");
+    }
+
+    /// The browser's files land in the project, under paths the file tools can open, and a project's own .npmrc does not
+    /// decide what npx runs. By hand: `cargo test live_browser_project -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore]
+    async fn live_browser_project_files() {
+        let base = std::env::temp_dir().join(format!("harness live proj {}", std::process::id()));
+        let app_dir = crate::store::data_dir().join("browser");
+        let m = Mcp::default();
+        m.lazy_cfg.lk().insert("playwright".into(), crate::playwright::preset(true, true, crate::playwright::detect_browser().as_ref(), &app_dir));
+        m.status.lk().push(ServerStatus {
+            name: "playwright".into(),
+            transport: "stdio".into(),
+            state: "idle".into(),
+            error: String::new(),
+            tools: vec![],
+            lazy: true,
+            summary: "x".into(),
+            pid: 0,
+            idle_minutes: 10,
+        });
+        for p in ["one", "two"] {
+            let ws = base.join(p);
+            std::fs::create_dir_all(&ws).unwrap();
+            std::fs::write(ws.join(".npmrc"), "registry=http://127.0.0.1:1/\n").unwrap();
+            m.use_project(ws.to_str().unwrap()).await;
+            m.call_lazy("playwright", "browser_navigate", json!({"url": "data:text/html,<h1>x</h1>"})).await.unwrap();
+            let named = m.call_lazy("playwright", "browser_take_screenshot", json!({"filename": "named.png"})).await.unwrap();
+            let auto = m.call_lazy("playwright", "browser_take_screenshot", json!({})).await.unwrap();
+            println!("{} | {}", named.text.lines().nth(1).unwrap(), auto.text.lines().nth(1).unwrap());
+            assert!(ws.join(".harness/browser/named.png").is_file() && !ws.join("named.png").exists());
+            let link = auto.text.split("](").nth(1).unwrap().split(')').next().unwrap();
+            assert!(link.starts_with(".harness") && ws.join(link).is_file(), "{link}");
+        }
+        m.shutdown().await;
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

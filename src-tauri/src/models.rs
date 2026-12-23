@@ -22,6 +22,12 @@ pub struct ModelEntry {
     /// "polystrata" | "llama" (before override)
     pub auto_engine: String,
     pub profile: Option<String>,
+    /// PolyStrata: the KV cache format a load uses when none is chosen ("" = no profile), for the memory estimate
+    pub poly_kv: String,
+    /// PolyStrata: the engine its profile starts, "strata-poly" | "strata" ("" = no profile); their options differ
+    pub poly_engine: String,
+    /// PolyStrata pictures: "has" (its profile reads them), "can" (it can be added here), or ""
+    pub poly_vision: String,
     /// attention shape from the GGUF header, for the load dialog's memory estimate
     pub kv: gguf::KvShape,
     /// MoE: experts per layer and experts used per token (0 = dense or not in the file), the load dialog's limits
@@ -181,7 +187,10 @@ pub fn scan(settings: &store::Settings) -> Vec<ModelEntry> {
             mmproj,
             engine,
             auto_engine: auto_engine.into(),
+            poly_kv: profile.map(|p| crate::engine::profile_kv(&p.path)).unwrap_or_default(),
+            poly_engine: profile.map(|p| crate::engine::profile_engine(&p.path).to_string()).unwrap_or_default(),
             profile: profile.map(|p| p.path.to_string_lossy().into_owned()),
+            poly_vision: profile.map(|p| crate::polyvision::state_of(&p.path)).unwrap_or_default(),
             kv: info.kv,
             experts: info.expert_count.unwrap_or(0),
             experts_used: info.expert_used.unwrap_or(0),
@@ -206,11 +215,26 @@ pub fn cached_or_scan(settings: &store::Settings) -> Vec<ModelEntry> {
     v
 }
 
+/// Why the first model folder that is there but cannot be read fails (a damaged drive, no permission): without this
+/// it looks like an empty folder. On a damaged drive the folder opens and only reading its entries fails.
+pub fn unreadable(dirs: &[String]) -> Option<String> {
+    dirs.iter().filter(|d| !d.trim().is_empty()).find_map(|d| match std::fs::read_dir(d).and_then(|mut entries| entries.try_for_each(|e| e.map(|_| ()))) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Some(format!("Windows could not read the model folder {d}: {e}")),
+        _ => None,
+    })
+}
+
 #[tauri::command]
 pub async fn models_scan() -> Result<Vec<ModelEntry>, String> {
     let s = store::load_settings();
-    let v = tauri::async_runtime::spawn_blocking(move || scan(&s)).await.map_err(|e| format!("scan crashed: {e}"))?;
+    let (v, bad) = tauri::async_runtime::spawn_blocking(move || (scan(&s), unreadable(&s.model_dirs))).await.map_err(|e| format!("scan crashed: {e}"))?;
     *CACHE.lk() = v.clone();
+    if let Some(why) = bad {
+        crate::log::error("models", &why);
+        if v.is_empty() {
+            return Err(why);
+        }
+    }
     Ok(v)
 }
 
@@ -222,6 +246,18 @@ mod tests {
         assert_eq!(polystrata_roots(r" D:\PolyStrata ; D:\PolyStrata2;"), vec![PathBuf::from(r"D:\PolyStrata"), PathBuf::from(r"D:\PolyStrata2")]);
         assert_eq!(profile_root(r"D:\PolyStrata2\terminal\strata-qwen4.json"), Some(PathBuf::from(r"D:\PolyStrata2")));
         assert_eq!(profile_root(r"C:\elsewhere\strata-x.json"), None);
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_read_is_named() {
+        let d = std::env::temp_dir().join(format!("harness-unreadable-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let file = d.join("not-a-folder");
+        std::fs::write(&file, "x").unwrap();
+        let s = |p: &Path| p.to_string_lossy().to_string();
+        assert_eq!(unreadable(&[s(&d), s(&d.join("gone")), String::new()]), None);
+        assert!(unreadable(&[s(&d), s(&file)]).unwrap().contains("not-a-folder"));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

@@ -104,7 +104,8 @@ export function SkillsPanel() {
         ))}
       </div>
       <div class="hint small">
-        To ask for one directly, name it: "use icm-architect to structure this folder". Your own skills go in
+        To use one, start your message with / and pick it: "/icm-architect structure this folder". The model also picks
+        one itself when a task fits. Your own skills go in
         <code> .agents/skills/</code> in your user folder (every project) or in a project.
       </div>
     </div>

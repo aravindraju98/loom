@@ -60,6 +60,12 @@ function LiveLog() {
     return out.slice(-600);
   }, [all, level, source, q]);
 
+  // open at the newest entry, also after changing a filter
+  useEffect(() => {
+    const el = box.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [level, source, q]);
+
   // follow the tail unless the user scrolled up
   useEffect(() => {
     const el = box.current;

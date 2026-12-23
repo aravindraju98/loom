@@ -5,7 +5,7 @@ import { listen } from "@tauri-apps/api/event";
 import { api, onAgentRun, onBgTask } from "./api";
 import type { AgentRun } from "./api";
 import { errText, settings, settingsOpen, toast } from "./state";
-import { appendOut, isPowerShell, promptFor, runCommand } from "./terminalUtil";
+import { addCommand, appendOut, isPowerShell, looksSecret, parseHistory, promptFor, runCommand } from "./terminalUtil";
 import { npmScripts } from "./terminalUtil";
 
 export interface Term {
@@ -16,8 +16,10 @@ export interface Term {
   out: string;
   running: boolean;
   code?: number | null;
-  /** commands typed here, oldest first: Up and Down walk them */
+  /** commands of earlier terminals and those typed here, oldest first: Up and Down walk them */
   history: string[];
+  /** a line was sent and the shell has not come back yet: what is typed now may be an answer to a program */
+  waiting?: boolean;
 }
 
 /** The pseudo-tab that lists what the agent is running, beside the shells the user opened. */
@@ -43,6 +45,24 @@ export function setTermHeight(h: number) {
   termHeight.value = Math.max(120, Math.min(700, Math.round(h)));
   try {
     localStorage.setItem(HEIGHT_KEY, String(termHeight.value));
+  } catch {
+    /* private mode */
+  }
+}
+
+const HISTORY_KEY = "harness.termHistory";
+const loadHistory = () => {
+  try {
+    return parseHistory(localStorage.getItem(HISTORY_KEY));
+  } catch {
+    return [];
+  }
+};
+/** Keep a command for the next terminals, also after the app was closed. */
+function remember(line: string) {
+  if (looksSecret(line)) return;
+  try {
+    localStorage.setItem(HISTORY_KEY, JSON.stringify(addCommand(loadHistory(), line)));
   } catch {
     /* private mode */
   }
@@ -81,7 +101,7 @@ export function initTerminal() {
   void onBgTask(() => void refreshAgentRuns());
   void refreshAgentRuns();
   void listen<{ id: string; data: string }>("term-out", (e) => patch(e.payload.id, (t) => ({ out: appendOut(t.out, e.payload.data) })));
-  void listen<{ id: string; cwd: string }>("term-cwd", (e) => patch(e.payload.id, () => ({ cwd: e.payload.cwd })));
+  void listen<{ id: string; cwd: string }>("term-cwd", (e) => patch(e.payload.id, () => ({ cwd: e.payload.cwd, waiting: false })));
   void listen<{ id: string; code: number | null }>("term-exit", (e) =>
     patch(e.payload.id, (t) => ({ running: false, code: e.payload.code, out: appendOut(t.out, `\n[the shell ended${e.payload.code != null ? ` with code ${e.payload.code}` : ""}]\n`) })),
   );
@@ -92,7 +112,7 @@ export async function newTerminal(): Promise<string | null> {
   try {
     const o = await api.termOpen(settings.value?.workspace || undefined);
     const n = terms.value.length + 1;
-    terms.value = [...terms.value, { id: o.id, title: `${o.shell} ${n}`, shell: o.shell, cwd: o.cwd, out: "", running: true, history: [] }];
+    terms.value = [...terms.value, { id: o.id, title: `${o.shell} ${n}`, shell: o.shell, cwd: o.cwd, out: "", running: true, history: loadHistory() }];
     activeTerm.value = o.id;
     showTerminal();
     return o.id;
@@ -132,7 +152,9 @@ async function currentShell(): Promise<Term | null> {
 export async function sendLine(id: string, line: string) {
   const t = terms.value.find((x) => x.id === id);
   if (!t || !t.running) return;
-  patch(id, (x) => ({ out: appendOut(x.out, `${promptFor(x.shell, x.cwd)}${line}\n`), history: line.trim() && x.history[x.history.length - 1] !== line ? [...x.history, line].slice(-200) : x.history }));
+  // an answer to a program that is still running (it may be a password) stays in this tab only
+  if (!t.waiting) remember(line);
+  patch(id, (x) => ({ out: appendOut(x.out, `${promptFor(x.shell, x.cwd)}${line}\n`), history: addCommand(x.history, line), waiting: true }));
   try {
     await api.termWrite(id, line);
   } catch (e) {

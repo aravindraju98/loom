@@ -3,7 +3,8 @@ import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { Icon } from "./icons";
 import type { IconName } from "./icons";
 import { ModelPicker } from "./ModelPicker";
-import type { FileChange, Msg, PlanStep } from "./api";
+import { api } from "./api";
+import type { FileChange, Msg, PlanStep, SavedCache } from "./api";
 import { md } from "./markdown";
 import { isImageFile } from "./images";
 import { exploreSummary, onlyLooked, timeline } from "./timeline";
@@ -11,12 +12,13 @@ import {
   addImages, agentMode, guardAskMode, answerAsk, asking, autoRun, setAutoRun, answerPermission, approvePlan, approvePlanDoc, attachments, busy, chat, imageAttachments, NO_VISION, pendingPlan,
   planOpenRequest, removeImage, contextUse, currentPlan, draft, engine, live, pending, planReady,
   regenerate, restoreReq, runError, runStatus, runningTool, send, setAgentMode, settings, stop, stripAttachments, thinking, toast,
-  toolProgress, touched, useTools, nudge, lastRunChanges, paused, continueRun, bgTasks, stopBg, chatElsewhere, startNewChat,
+  toolProgress, touched, useTools, nudge, guardSkill, lastRunChanges, paused, continueRun, bgTasks, stopBg, chatElsewhere, startNewChat, loadModel,
 } from "./state";
 import { openWorkspace } from "./workbench/state";
 import type { AgentMode } from "./state";
 import type { RunMode } from "./api";
 import { MentionMenu, useMention } from "./Mention";
+import { SkillMenu, useSkillMenu } from "./SkillMenu";
 
 const MODES: { id: AgentMode; label: string; icon: IconName; hint: string }[] = [
   { id: "agent", label: "Agent", icon: "infinity", hint: "Agent: edits files in the workspace (each change can be restored); commands follow auto-run." },
@@ -33,7 +35,7 @@ function ModeSwitch() {
         return (
           <button key={m.id} role="radio" aria-checked={on} aria-label={m.label} class={on ? "on" : ""} title={m.hint} onClick={() => setAgentMode(m.id)}>
             <Icon name={m.icon} size={14} />
-            {on && <span>{m.label}</span>}
+            <span>{m.label}</span>
           </button>
         );
       })}
@@ -41,16 +43,17 @@ function ModeSwitch() {
   );
 }
 
-const AUTO_RUN: { id: RunMode; label: string; icon: IconName; hint: string }[] = [
-  { id: "ask", label: "Ask every time", icon: "shield", hint: "Every command waits for you." },
-  { id: "allowlist", label: "Use allowlist", icon: "shield-check", hint: "Commands on your allow list run; others wait for you." },
-  { id: "auto", label: "Run everything", icon: "zap", hint: "Everything inside the workspace runs. Outside it, deletes, dotfiles and dangerous commands still ask." },
+const AUTO_RUN: { id: RunMode; label: string; short: string; icon: IconName; hint: string }[] = [
+  { id: "ask", label: "Ask every time", short: "Ask first", icon: "shield", hint: "Every command waits for you." },
+  { id: "allowlist", label: "Use allowlist", short: "Allowlist", icon: "shield-check", hint: "Commands on your allow list run; others wait for you." },
+  { id: "auto", label: "Run everything", short: "Run all", icon: "zap", hint: "Everything inside the workspace runs. Outside it, deletes, dotfiles and dangerous commands still ask." },
 ];
 
 /** An icon button that opens a small menu of choices, each with an icon and one line of help. */
 function IconMenu<T extends string>({ label, items, value, onPick, hot }: {
   label: string;
-  items: { id: T; label: string; icon: IconName; hint: string }[];
+  /** `short`: shown beside the icon */
+  items: { id: T; label: string; short?: string; icon: IconName; hint: string }[];
   value: T;
   onPick: (v: T) => void;
   /** the choice(s) to show highlighted (the one that does the most without asking) */
@@ -67,7 +70,7 @@ function IconMenu<T extends string>({ label, items, value, onPick, hot }: {
       onKeyDown={(e) => e.key === "Escape" && setOpen(false)}
     >
       <button
-        class={`icon-btn ${(Array.isArray(hot) ? hot : [hot]).includes(cur.id) ? "hot" : ""}`}
+        class={`icon-btn ${cur.short ? "named" : ""} ${(Array.isArray(hot) ? hot : [hot]).includes(cur.id) ? "hot" : ""}`}
         aria-label={`${label}: ${cur.label}`}
         aria-haspopup="menu"
         aria-expanded={open}
@@ -75,6 +78,7 @@ function IconMenu<T extends string>({ label, items, value, onPick, hot }: {
         onClick={() => setOpen(!open)}
       >
         <Icon name={cur.icon} />
+        {cur.short && <span class="icon-label">{cur.short}</span>}
       </button>
       {open && (
         <div class="menu-pop icon-menu-pop" role="menu" aria-label={label}>
@@ -114,6 +118,61 @@ const THINK: { id: Thinking; label: string; icon: IconName; hint: string }[] = T
 /** Thinking for reasoning models (Qwen3 and similar): off, a low / medium / high effort, or the model's own way. */
 function ThinkPicker() {
   return <IconMenu label="Thinking" items={THINK} value={thinking.value} onPick={(v) => (thinking.value = v)} hot={["low", "medium", "high", "on"]} />;
+}
+
+/** "+": what a message can take along or change now and then, so the row keeps to what matters most. */
+function PlusMenu({ canSee, onPicture }: { canSee: boolean; onPicture: () => void }) {
+  const [open, setOpen] = useState(false);
+  const noFolder = useTools.value && !settings.value?.workspace;
+  const pick = (f: () => void) => () => {
+    f();
+    setOpen(false);
+  };
+  return (
+    <div
+      class="icon-menu"
+      onFocusOut={(e) => {
+        if (!(e.currentTarget as HTMLElement).contains(e.relatedTarget as Node | null)) setOpen(false);
+      }}
+      onKeyDown={(e) => e.key === "Escape" && setOpen(false)}
+    >
+      <button class="icon-btn" aria-label="More" aria-haspopup="menu" aria-expanded={open} title="Pictures, tools and thinking" onClick={() => setOpen(!open)}>
+        <Icon name="plus" />
+        {noFolder && <i class="warn-dot" />}
+      </button>
+      {open && (
+        <div class="menu-pop icon-menu-pop" role="menu" aria-label="More">
+          <button role="menuitem" class="menu-item" disabled={!canSee} onClick={pick(onPicture)}>
+            <Icon name="image" size={14} />
+            <span class="grow">
+              <b>Attach a picture</b>
+              <span class="hint small">{canSee ? "Or paste one into the message box." : NO_VISION}</span>
+            </span>
+          </button>
+          <button role="menuitemcheckbox" aria-checked={useTools.value} class="menu-item" onClick={pick(() => (useTools.value = !useTools.value))}>
+            <Icon name="wrench" size={14} />
+            <span class="grow">
+              <b>Tools</b>
+              <span class="hint small">{!useTools.value ? "Off: the model can only answer in text." : noFolder ? "On, for MCP only. Open a folder to work on files." : "On: files, commands and MCP."}</span>
+            </span>
+            {useTools.value && <Icon name="check" size={13} />}
+          </button>
+          {engine.value.engine !== "openai" && (
+            <>
+              <div class="menu-title">Thinking</div>
+              {THINK.map((t) => (
+                <button key={t.id} role="menuitemradio" aria-checked={thinking.value === t.id} class={`menu-item ${thinking.value === t.id ? "on" : ""}`} title={t.hint} onClick={pick(() => (thinking.value = t.id))}>
+                  <Icon name={t.icon} size={14} />
+                  <span class="grow">{t.label}</span>
+                  {thinking.value === t.id && <Icon name="check" size={13} />}
+                </button>
+              ))}
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
 }
 
 /** The plan the model saved: a card in the chat that opens it in the editor, where it can be edited and approved. */
@@ -168,7 +227,38 @@ function PlanBar() {
   );
 }
 
-function PlanList({ steps }: { steps: PlanStep[] }) {
+/** The chat has a prompt cache on disk that the loaded model cannot use: offer the settings that made it. */
+function CacheBar() {
+  const [saved, setSaved] = useState<SavedCache | null>(null);
+  const [dismissed, setDismissed] = useState("");
+  const id = chat.value.id;
+  const state = engine.value.state;
+  const ctx = engine.value.ctx;
+  const model = engine.value.model_id;
+  useEffect(() => {
+    let live = true;
+    setSaved(null);
+    if (state === "loading") return;
+    api.kvChatSaved(id).then((s) => live && setSaved(s)).catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [id, state, ctx, model]);
+  if (!saved || saved.reusable || dismissed === id || busy.value) return null;
+  const kv = saved.config.kv ?? saved.config.cache_type_k;
+  return (
+    <div class="plan-approve" role="status">
+      <span class="grow">
+        This chat's saved cache ({Math.round(saved.tokens / 1000)}k tokens) was made with {saved.model_name}, context {Math.round(saved.ctx / 1000)}k
+        {kv ? `, KV ${kv}` : ""}. With those settings it is not read again.
+      </span>
+      <button class="primary" onClick={() => void loadModel(saved.model_id, saved.engine, saved.config)}>Load those settings</button>
+      <button class="x" aria-label="Dismiss" title="Keep the current settings: the chat is read again" onClick={() => setDismissed(id)}>×</button>
+    </div>
+  );
+}
+
+export function PlanList({ steps }: { steps: PlanStep[] }) {
   return (
     <ol class="plan">
       {steps.map((s, i) => (
@@ -184,45 +274,16 @@ function PlanList({ steps }: { steps: PlanStep[] }) {
 
 const PLAN_OPEN_KEY = "harness.planCardOpen";
 
-/** The model's current checklist, pinned above the composer while it works. Folded to one line by default
- *  (the step in progress); click to see every step. The choice is remembered. */
-function PlanCard() {
-  const p = currentPlan.value;
-  const [open, setOpenState] = useState(() => localStorage.getItem(PLAN_OPEN_KEY) === "1");
-  const setOpen = (v: boolean) => {
-    setOpenState(v);
-    localStorage.setItem(PLAN_OPEN_KEY, v ? "1" : "0");
-  };
-  if (!p || (!busy.value && p.every((s) => s.status === "done"))) return null;
-  const done = p.filter((s) => s.status === "done").length;
-  const now = p.find((s) => s.status === "in_progress") ?? p.find((s) => s.status !== "done");
-  return (
-    <div class={`plan-card ${open ? "open" : "folded"}`}>
-      <button class="plan-head" aria-expanded={open} title={open ? "Hide the steps" : "Show every step"} onClick={() => setOpen(!open)}>
-        <span class="plan-chev" aria-hidden="true"><Icon name="chevron" size={12} /></span>
-        <span class="plan-count">Plan {done}/{p.length}</span>
-        <span class="grow ellipsis plan-now">{!open && now ? now.step : ""}</span>
-        <span class="plan-bar" aria-hidden="true"><i style={{ width: `${(done / p.length) * 100}%` }} /></span>
-      </button>
-      {open && <PlanList steps={p} />}
-    </div>
-  );
+/** The files the latest request changed that you have not decided on yet; null while it runs or when there are none. */
+function openChanges() {
+  const { index, files } = lastRunChanges.value;
+  if (busy.value || index < 0) return null;
+  const decided = runDecisions.value;
+  const left = files.filter((f) => !decided[decisionKey(index, f.path)]);
+  return left.length ? { index, left } : null;
 }
 
-/**
- * Files the agent changed for the latest request, above the message box once the run has finished: review
- * each one as a diff, keep it, or put it back. One line until you open it.
- */
-function RunChanges() {
-  const { index, files } = lastRunChanges.value;
-  const [open, setOpen] = useState(false);
-  if (busy.value || index < 0 || !files.length) return null;
-  const decided = runDecisions.value;
-  const state = (f: RunChange) => decided[decisionKey(index, f.path)];
-  const left = files.filter((f) => !state(f));
-  if (!left.length) return null;
-  const added = left.reduce((n, f) => n + f.added, 0);
-  const removed = left.reduce((n, f) => n + f.removed, 0);
+function ChangeButtons({ index, left }: { index: number; left: RunChange[] }) {
   const revertAll = async () => {
     const ok = await confirmDialog({
       title: "Revert all changes from this run?",
@@ -233,36 +294,73 @@ function RunChanges() {
     if (ok) for (const f of left) await revertRunFile(index, f.path);
   };
   return (
-    <div class={`run-changes ${open ? "open" : "folded"}`}>
+    <>
+      <button class="chip-btn" title="Keep every change and clear this list" onClick={() => left.forEach((f) => keepRunFile(index, f.path))}>Keep all</button>
+      <button class="chip-btn danger-text" title="Put every file back to before your last message" onClick={() => void revertAll()}>Revert all</button>
+    </>
+  );
+}
+
+/** Each changed file: review it as a diff, keep it, or put it back. */
+function ChangedFiles({ index, left }: { index: number; left: RunChange[] }) {
+  return (
+    <ul class="run-files">
+      {left.map((f) => {
+        const cut = Math.max(f.path.lastIndexOf("/"), f.path.lastIndexOf("\\"));
+        return (
+          <li key={f.path}>
+            <button class="run-file link" title={`Review ${f.path} as a diff`} onClick={() => void reviewAgentChange(f.path)} disabled={f.kind === "delete"}>
+              <span class="run-file-name">{f.path.slice(cut + 1)}</span>
+              <span class="run-file-dir ellipsis">{cut > 0 ? f.path.slice(0, cut) : ""}</span>
+            </button>
+            {f.kind === "create" ? <span class="badge">new</span> : f.kind === "delete" ? <span class="badge">deleted</span> : null}
+            <DiffStat added={f.added} removed={f.removed} />
+            <button class="chip-btn" onClick={() => keepRunFile(index, f.path)}>Keep</button>
+            <button class="chip-btn danger-text" onClick={() => void revertRunFile(index, f.path)}>Revert</button>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+/**
+ * One line above the message box: the model's plan (the step in progress) and, once the run has finished, the files it
+ * changed. Click it for every step and every file. Whether it is open is remembered.
+ */
+function WorkStrip() {
+  const p = currentPlan.value;
+  const plan = p && (busy.value || !p.every((s) => s.status === "done")) ? p : null;
+  const changes = openChanges();
+  const [open, setOpenState] = useState(() => localStorage.getItem(PLAN_OPEN_KEY) === "1");
+  const setOpen = (v: boolean) => {
+    setOpenState(v);
+    localStorage.setItem(PLAN_OPEN_KEY, v ? "1" : "0");
+  };
+  if (!plan && !changes) return null;
+  const done = plan?.filter((s) => s.status === "done").length ?? 0;
+  const step = plan?.find((s) => s.status === "in_progress") ?? plan?.find((s) => s.status !== "done");
+  const n = changes?.left.length ?? 0;
+  return (
+    <div class={`plan-card run-changes ${open ? "open" : "folded"}`}>
       <div class="run-changes-head">
-        <button class="plan-head" aria-expanded={open} onClick={() => setOpen(!open)} title={open ? "Hide the list" : "Show each file"}>
+        <button class="plan-head" aria-expanded={open} title={open ? "Hide the details" : plan && changes ? "Show the steps and the changed files" : plan ? "Show every step" : "Show each file"} onClick={() => setOpen(!open)}>
           <span class="plan-chev" aria-hidden="true"><Icon name="chevron" size={12} /></span>
-          <span class="plan-count">{left.length} file{left.length === 1 ? "" : "s"} changed</span>
-          <DiffStat added={added} removed={removed} />
-          <span class="grow" />
+          {plan && <span class="plan-count">Plan {done}/{plan.length}</span>}
+          {plan && <span class="grow ellipsis plan-now">{!open && step ? step.step : ""}</span>}
+          {changes && (
+            <span class="strip-files">
+              {n} file{n === 1 ? "" : "s"} changed
+              <DiffStat added={changes.left.reduce((a, f) => a + f.added, 0)} removed={changes.left.reduce((a, f) => a + f.removed, 0)} />
+            </span>
+          )}
+          {plan && !changes && <span class="plan-bar" aria-hidden="true"><i style={{ width: `${(done / plan.length) * 100}%` }} /></span>}
         </button>
-        <button class="chip-btn" title="Keep every change and clear this list" onClick={() => left.forEach((f) => keepRunFile(index, f.path))}>Keep all</button>
-        <button class="chip-btn danger-text" title="Put every file back to before your last message" onClick={() => void revertAll()}>Revert all</button>
+        {/* with a plan beside them there is no room for these until the strip is open */}
+        {changes && (open || !plan) && <ChangeButtons {...changes} />}
       </div>
-      {open && (
-        <ul class="run-files">
-          {left.map((f) => {
-            const cut = Math.max(f.path.lastIndexOf("/"), f.path.lastIndexOf("\\"));
-            return (
-              <li key={f.path}>
-                <button class="run-file link" title={`Review ${f.path} as a diff`} onClick={() => void reviewAgentChange(f.path)} disabled={f.kind === "delete"}>
-                  <span class="run-file-name">{f.path.slice(cut + 1)}</span>
-                  <span class="run-file-dir ellipsis">{cut > 0 ? f.path.slice(0, cut) : ""}</span>
-                </button>
-                {f.kind === "create" ? <span class="badge">new</span> : f.kind === "delete" ? <span class="badge">deleted</span> : null}
-                <DiffStat added={f.added} removed={f.removed} />
-                <button class="chip-btn" onClick={() => keepRunFile(index, f.path)}>Keep</button>
-                <button class="chip-btn danger-text" onClick={() => void revertRunFile(index, f.path)}>Revert</button>
-              </li>
-            );
-          })}
-        </ul>
-      )}
+      {open && plan && <PlanList steps={plan} />}
+      {open && changes && <ChangedFiles {...changes} />}
     </div>
   );
 }
@@ -577,9 +675,13 @@ function PermissionBar({ name, args }: { name: string; args: string }) {
             {more && (
               <div class="menu-pop" role="menu">
                 {shell ? (
-                  <button role="menuitem" class="menu-item" onClick={() => void answerPermission(true, "prefix")}>
-                    Always allow <code>{shell.prefix}</code> commands
-                  </button>
+                  shell.prefix ? (
+                    <button role="menuitem" class="menu-item" onClick={() => void answerPermission(true, "prefix")}>
+                      Always allow <code>{shell.prefix.split("\n").join(", ")}</code> commands
+                    </button>
+                  ) : (
+                    <button role="menuitem" class="menu-item" disabled>Nothing to add to the allow list for this command</button>
+                  )
                 ) : (
                   <button role="menuitem" class="menu-item" onClick={() => void answerPermission(true, "workspace")}>
                     Always allow {what} in this workspace
@@ -756,6 +858,14 @@ function MessageView({ m, all, index, compact, skipCall, noReasoning }: { m: Msg
       </details>
     );
   }
+  if (m.role === "user" && m.ui?.notice === "wrapup") {
+    return (
+      <details class="msg notice-line">
+        <summary class="hint small"><Icon name="layers" size={11} /> Asked the model to tidy up before finishing</summary>
+        <Markdown text={m.content ?? ""} />
+      </details>
+    );
+  }
   if (m.role === "user" && m.ui?.notice === "instructions") {
     return (
       <details class="msg notice-line">
@@ -906,8 +1016,11 @@ function Composer() {
   }, [text === ""]);
   const [caret, setCaret] = useState(0);
   const mention = useMention(text, caret);
-  const pickMention = (i: number) => {
-    const r = mention.pick(i);
+  const skills = useSkillMenu(text, caret);
+  // the list that is open: files for "@", skills for "/"
+  const menu = mention.open ? mention : skills.open ? skills : null;
+  const pickFrom = (i: number) => {
+    const r = menu?.pick(i);
     if (!r) return;
     setText(r.text);
     setCaret(r.caret);
@@ -920,7 +1033,7 @@ function Composer() {
       if (!text.trim()) return;
       const t = text;
       setText("");
-      void nudge(t).then((ok) => !ok && setText(t));
+      void guardSkill(t).then((ok) => ok && nudge(t)).then((ok) => !ok && setText(t));
       return;
     }
     if (!ready || (!text.trim() && !imgs.length)) return;
@@ -929,7 +1042,7 @@ function Composer() {
       return;
     }
     const t = text;
-    void guardAskMode(t).then((ok) => {
+    void guardSkill(t).then((ok) => ok && guardAskMode(t)).then((ok) => {
       if (!ok) return;
       setText("");
       void send(t);
@@ -938,6 +1051,7 @@ function Composer() {
   return (
     <div class="composer">
       <PlanBar />
+      <CacheBar />
       {attachments.value.length > 0 && (
         <div class="chips">
           {attachments.value.map((p) => (
@@ -958,20 +1072,21 @@ function Composer() {
           ))}
         </div>
       )}
-      {mention.open && <MentionMenu items={mention.items} sel={mention.sel} onPick={pickMention} />}
+      {mention.open && <MentionMenu items={mention.items} sel={mention.sel} onPick={pickFrom} />}
+      {!mention.open && skills.open && <SkillMenu items={skills.items} sel={skills.sel} onPick={pickFrom} />}
       <textarea
         ref={ta}
         onPaste={onPaste}
         value={text}
         aria-label="Message"
         aria-autocomplete="list"
-        aria-expanded={mention.open}
+        aria-expanded={!!menu}
         placeholder={
-          busy.value ? "Steer the model: a note it reads before its next step, without stopping  (Enter to send)"
+          busy.value ? "Add a note. The model reads it before its next step"
           : !ready ? "Load a model from the Models tab to start"
-          : agentMode.value === "plan" ? "Describe what you want. The model will plan it first…  (Enter to send, @ to attach a file)"
-          : agentMode.value === "ask" ? "Ask about the code. Nothing will be changed…  (Enter to send, @ to attach a file)"
-          : "Message the model…  (Enter to send, Shift+Enter for newline, @ to attach a file)"
+          : agentMode.value === "plan" ? "Describe what you want, and the model plans it first. Type / for skills, @ for files"
+          : agentMode.value === "ask" ? "Ask about the code. Nothing will be changed. Type / for skills, @ for files"
+          : "Ask for a change. Type / for skills, @ for files"
         }
         onInput={(e) => {
           setText((e.target as HTMLTextAreaElement).value);
@@ -980,20 +1095,20 @@ function Composer() {
         onClick={trackCaret}
         onKeyUp={(e) => !["ArrowUp", "ArrowDown", "Enter", "Tab", "Escape"].includes(e.key) && trackCaret(e)}
         onKeyDown={(e) => {
-          if (mention.open) {
+          if (menu) {
             if (e.key === "ArrowDown" || e.key === "ArrowUp") {
               e.preventDefault();
-              mention.move(e.key === "ArrowDown" ? 1 : -1);
+              menu.move(e.key === "ArrowDown" ? 1 : -1);
               return;
             }
             if (e.key === "Enter" || e.key === "Tab") {
               e.preventDefault();
-              pickMention(mention.sel);
+              pickFrom(menu.sel);
               return;
             }
             if (e.key === "Escape") {
               e.preventDefault();
-              mention.close();
+              menu.close();
               return;
             }
           }
@@ -1004,29 +1119,17 @@ function Composer() {
         }}
         rows={2}
       />
-      <div class="composer-row">
+      <div class={`composer-row ${busy.value ? "busy" : ""}`}>
         <div class="composer-left">
         {useTools.value && <ModeSwitch />}
         {useTools.value && agentMode.value === "agent" && <AutoRunPicker />}
-        <button
-          class={`icon-btn tool-toggle ${useTools.value ? "on" : ""}`}
-          aria-pressed={useTools.value}
-          aria-label="Tools"
-          title={useTools.value ? (settings.value?.workspace ? "Tools on: file access and MCP (click to turn off)" : "Tools on: MCP only. Pick a workspace in the Files tab for file access") : "Tools off (click to turn on)"}
-          onClick={() => (useTools.value = !useTools.value)}
-        >
-          <Icon name="wrench" />
-          {useTools.value && !settings.value?.workspace && <i class="warn-dot" />}
-        </button>
-        <button
-          class={`icon-btn ${imgs.length ? "on" : ""}`}
-          aria-label="Attach picture"
-          title={canSee ? "Attach a picture (or paste one into the message box)" : NO_VISION}
-          disabled={!canSee}
-          onClick={() => picker.current?.click()}
-        >
-          <Icon name="image" />
-        </button>
+        {!useTools.value && (
+          <button class="icon-btn named" title="The model can only answer in text. Click to turn tools on" onClick={() => (useTools.value = true)}>
+            <Icon name="wrench" />
+            <span class="icon-label">Tools off</span>
+          </button>
+        )}
+        <PlusMenu canSee={canSee} onPicture={() => picker.current?.click()} />
         <input
           ref={picker}
           type="file"
@@ -1039,9 +1142,8 @@ function Composer() {
             el.value = "";
           }}
         />
-        {engine.value.engine !== "openai" && (
-          <ThinkPicker />
-        )}
+        {/* a thinking level you chose stays in sight; the model's own way needs no icon */}
+        {engine.value.engine !== "openai" && thinking.value !== "auto" && <ThinkPicker />}
         </div>
         <div class="composer-right">
         {busy.value ? (
@@ -1050,7 +1152,7 @@ function Composer() {
             <button class="danger" onClick={() => void stop()}>Stop</button>
           </>
         ) : (
-          <button class="primary send" aria-label="Send" disabled={!ready || (!text.trim() && !imgs.length)} onClick={submit}>
+          <button class="primary send" aria-label="Send" title="Send (Enter). Shift+Enter starts a new line" disabled={!ready || (!text.trim() && !imgs.length)} onClick={submit}>
             <span class="send-label">Send</span>
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6" /></svg>
           </button>
@@ -1125,8 +1227,7 @@ export function ChatView() {
         <PausedCard />
         <BgChips />
       </div>
-      <PlanCard />
-      <RunChanges />
+      <WorkStrip />
       {chatElsewhere.value ? <ElsewhereBar folder={chatElsewhere.value} /> : <Composer />}
     </div>
   );

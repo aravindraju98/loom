@@ -163,9 +163,75 @@ pub async fn poly_install_cancel(ps: State<'_, PolyStore>, dir: String) -> Resul
     ps.call(&root, "strata_install", json!({"cancel": true})).await
 }
 
+const ENGINE_FIX: &str = include_str!("poly_engine_fix.py");
+
+/// PolyStrata tries a new standard engine with an installed model, and may pick one made for its other engine
+/// (strata-poly); the engine then refuses `--model`, and setup says there is no ready-made engine. Returns the GPU
+/// backend ("hip", "cuda") of the newest failed try when that is what its log shows.
+fn tested_with_the_wrong_model(term: &Path) -> Option<String> {
+    let logs = term.join("engine-feed").join(".updates").join("logs");
+    let newest = std::fs::read_dir(logs)
+        .ok()?
+        .flatten()
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n.starts_with("test-start-") && n.ends_with("-failed")
+        })
+        .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok())?
+        .path();
+    let log = std::fs::read(newest.join("engine.log")).ok()?;
+    if !String::from_utf8_lossy(&log).lines().any(|l| l.trim() == "unknown argument: --model") {
+        return None;
+    }
+    let run: Value = serde_json::from_slice(&std::fs::read(newest.join("run.json")).ok()?).ok()?;
+    run["backend"].as_str().filter(|b| !b.is_empty()).map(str::to_string)
+}
+
+/// After an install stopped without a ready-made engine: when the cause is the mix-up above, install the engine
+/// through PolyStrata's own updater without that model. True = the engine is in place, start the install again.
+#[tauri::command]
+pub async fn poly_engine_repair(dir: String) -> Result<bool, String> {
+    let root = checked_root(&dir)?;
+    let term = terminal_dir(&root).ok_or("this PolyStrata version has no model store")?;
+    let Some(backend) = tested_with_the_wrong_model(&term) else { return Ok(false) };
+    crate::log::info("polystrata", "setup tested its engine with a model made for the other one; installing the engine without that test");
+    let mut c = tokio::process::Command::new(python_for(&term));
+    c.arg("-c").arg(ENGINE_FIX).arg(&term).arg(&backend).current_dir(&term).env("PYTHONUTF8", "1");
+    c.stdin(std::process::Stdio::null()).kill_on_drop(true);
+    crate::platform::background(&mut c);
+    let o = tokio::time::timeout(std::time::Duration::from_secs(3600), c.output())
+        .await
+        .map_err(|_| "the engine download took over an hour".to_string())?
+        .map_err(|e| format!("could not run PolyStrata's updater: {e}"))?;
+    let text = format!("{}\n{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    let last = text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("no output").trim().to_string();
+    if !o.status.success() {
+        crate::log::write("warn", "polystrata", &format!("the engine could not be installed: {}", text.trim()), None, None);
+        return Err(last);
+    }
+    crate::log::info("polystrata", &format!("engine: {last}"));
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_wrong_model_mix_up_is_repaired() {
+        let tmp = std::env::temp_dir().join(format!("harness-polyfix-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(tested_with_the_wrong_model(&tmp), None);
+        let d = tmp.join("engine-feed").join(".updates").join("logs").join("test-start-0.1.66-failed");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("run.json"), r#"{"backend":"hip"}"#).unwrap();
+        std::fs::write(d.join("engine.log"), "engine started\r\nunknown argument: --model\r\nstrata generate --pack DIR\r\n").unwrap();
+        assert_eq!(tested_with_the_wrong_model(&tmp).as_deref(), Some("hip"));
+        // an engine that really failed keeps its error
+        std::fs::write(d.join("engine.log"), "engine started --model x\nhipErrorNoBinaryForGpu\n").unwrap();
+        assert_eq!(tested_with_the_wrong_model(&tmp), None);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 
     #[test]
     fn install_args_keep_known_non_empty_options() {

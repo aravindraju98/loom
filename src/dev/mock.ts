@@ -205,7 +205,7 @@ if (injected?.settings) Object.assign(settings, injected.settings);
 const models = injected?.models ? (injected.models as never) : [
   { id: "m1", name: "qwen2.5-coder-7b-instruct", arch: "qwen2", quant: "Q4_K_M", size_bytes: 4.68e9, ctx_train: 32768, moe: false, parts: [], mmproj: null, engine: "llama", auto_engine: "llama", profile: null, kv: { layers: 28, heads: 28, kv_heads: 4, embd: 3584, key_len: 0, value_len: 0, full_attn_every: 0 } },
   { id: "m2", name: "Qwen3-30B-A3B-Instruct", arch: "qwen3moe", quant: "Q4_K_XL", size_bytes: 17.7e9, ctx_train: 262144, moe: true, parts: [], mmproj: null, engine: "llama", auto_engine: "llama", profile: null, kv: { layers: 48, heads: 32, kv_heads: 4, embd: 2048, key_len: 128, value_len: 128, full_attn_every: 0 }, experts: 128, experts_used: 8 },
-  { id: "m4", name: "strata-example-moe", arch: "qwen35moe", quant: "UD-Q4_K_XL", size_bytes: 22.1e9, ctx_train: 262144, moe: true, parts: [], mmproj: null, engine: "polystrata", auto_engine: "polystrata", profile: "C:\\Tools\\PolyStrata\\terminal\\strata-example.json", kv: { layers: 40, heads: 16, kv_heads: 2, embd: 2048, key_len: 256, value_len: 256, full_attn_every: 4 }, experts: 256, experts_used: 8 },
+  { id: "m4", name: "strata-example-moe", arch: "qwen35moe", quant: "UD-Q4_K_XL", size_bytes: 22.1e9, ctx_train: 262144, moe: true, parts: [], mmproj: null, engine: "polystrata", auto_engine: "polystrata", profile: "C:\\Tools\\PolyStrata\\terminal\\strata-example.json", poly_vision: "can", kv: { layers: 40, heads: 16, kv_heads: 2, embd: 2048, key_len: 256, value_len: 256, full_attn_every: 4 }, experts: 256, experts_used: 8 },
   // sliding-window and looped layers (the shape read from an Inkling 2 Mini GGUF), and a 1M training context
   { id: "m5", name: "example-looped-moe", arch: "inkling2_loop", quant: "UD-Q2_K_XL", size_bytes: 9.1e9, ctx_train: 1048576, moe: true, parts: [], mmproj: null, engine: "llama", auto_engine: "llama", profile: null, kv: { layers: 24, heads: 24, kv_heads: 8, embd: 2304, key_len: 128, value_len: 128, full_attn_every: 0, full_apps: 8, swa_apps: 40, swa_window: 1024, swa_key_len: 128, swa_value_len: 128 }, experts: 128, experts_used: 8 },
   { id: "m3", name: "gemma-3-12b-it", arch: "gemma3", quant: "Q5_K_M", size_bytes: 8.4e9, ctx_train: 131072, moe: false, parts: [], mmproj: "x", engine: "llama", auto_engine: "llama", profile: null },
@@ -362,6 +362,9 @@ export function installMock() {
         case "polystrata_latest": return { tag: "v0.2.20-poly.10", published: "", url: "https://github.com/simplexai-labs/PolyStrata/releases" };
         case "poly_inspect": return { supported: true, verdict: "Strata: Qwen4-35B-A3B (architecture 'qwen4exp'): PolyStrata runs it on the strata-poly engine; install it with --family qwen4 or --custom-gguf <file>", details: "routed experts 33.02B 5.17 bits/w", target: "E:\\Models\\x.gguf" };
         case "poly_custom_setup": return null;
+        case "poly_vision_plan": return { can_add: true, has_vision: false, arch: "qwen4exp", reason: "This downloads mmproj-BF16.gguf (0.9 GB), builds the picture reader from PolyStrata's source with your Visual Studio C++ tools (a minute or less), adds the picture reader to this model's profile: the CPU reads the pictures, so no VRAM is used.", mmproj_gb: 0.9, mmproj_present: false, reader_present: false, can_build: true };
+        case "poly_add_vision": return null;
+        case "poly_vision_support": return { available: false, backend: "hip", reason: "The AMD engine of this PolyStrata has no image reader (its build file says so), so a model set up here answers in text only. Use the Add image input link on the model in the Models list: it builds a CPU reader from PolyStrata's source." };
         case "term_open": return { id: "t1", shell: "PowerShell", cwd: "C:\\Users\\you\\project" };
         case "term_write": case "term_kill": return null;
         case "kv_disk_info": return { mode: "auto", dir: "C:\\Users\\you\\AppData\\Roaming\\harness\\kvcache\\slots", drive: "ssd", drive_name: "Samsung SSD 870 EVO 500GB", decision: { on: false, reason: "Off by default: the folder is on an SSD, and saving the cache there spends its write endurance. Not recommended, but you can turn it on." }, used_bytes: 0, written_bytes: 0, max_gb: 20, prefill_tok_s: 512, disk_tok_s: null };
@@ -375,6 +378,7 @@ export function installMock() {
         ];
         case "agent_run_output": return "> vite\n  ready in 312 ms\n  Local: http://localhost:1420/\n";
         case "agent_run_stop": return null;
+        case "poly_engine_repair": return false;
         case "polystrata_installs": return [{ dir: "C:\\Tools\\PolyStrata", version: null, git: false, profiles: 3 }, { dir: "C:\\Tools\\PolyStrata-new", version: "v0.2.20-poly.9", git: true, profiles: 1 }];
         case "poly_catalog": return { summary: "", contexts: [8192, 32768, 65536, 131072, 262144], context_note: "longer contexts need more VRAM (fewer experts fit on the GPU)",
           this_pc: { ram_gb: 31.9, gpus: [{ name: "Example GPU", vram_gb: 15.9, vendor: "amd" }] },

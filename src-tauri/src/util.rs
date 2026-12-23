@@ -54,6 +54,18 @@ pub fn plain(p: std::path::PathBuf) -> std::path::PathBuf {
     }
 }
 
+/// Create a folder for the app's own files inside a project, kept out of git and out of the agent's file searches.
+pub fn private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    for f in [".gitignore", ".ignore"] {
+        let p = dir.join(f);
+        if !p.exists() {
+            std::fs::write(p, "# Harness: pictures and browser files, removed after a week; not for git or search\n*\n")?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { save } from "@tauri-apps/plugin-dialog";
 import { api } from "../api";
+import type { KvDiskInfo } from "../api";
 import type { ChatHit, ChatSummary } from "../api";
 import { ChatView } from "../ChatView";
 import { Icon } from "../icons";
-import { busy, chat, chatFilter, chatMarkdown, chats, errText, openChat, refreshChats, removeChat, renameChat, settings, showAllChats, startNewChat, toast } from "../state";
+import { busy, chat, chatFilter, chatMarkdown, chats, errText, openChat, refreshChats, removeChat, renameChat, setChatKvCache, settings, showAllChats, startNewChat, toast } from "../state";
 import { confirmDialog } from "../ui/Confirm";
 
 function when(ts: number): string {
@@ -163,6 +164,72 @@ function ChatMenu({ onClose }: { onClose: () => void }) {
   );
 }
 
+/**
+ * This chat's prompt cache on disk, from the chat header: follow Settings, always save this chat, or never. The icon is lit
+ * when this chat is saved, so it is clear at a glance. Turning it off deletes what was saved of the chat.
+ */
+function CacheMenu() {
+  const [open, setOpen] = useState(false);
+  const [info, setInfo] = useState<KvDiskInfo | null>(null);
+  const ref = useRef<HTMLDivElement>(null);
+  const own = chat.value.kv_cache;
+  useEffect(() => {
+    void api.kvDiskInfo().then(setInfo).catch(() => setInfo(null));
+  }, [open, own]);
+  useEffect(() => {
+    if (!open) return;
+    const off = (e: MouseEvent) => !ref.current?.contains(e.target as Node) && setOpen(false);
+    const esc = (e: KeyboardEvent) => e.key === "Escape" && setOpen(false);
+    window.addEventListener("mousedown", off);
+    window.addEventListener("keydown", esc);
+    return () => {
+      window.removeEventListener("mousedown", off);
+      window.removeEventListener("keydown", esc);
+    };
+  }, [open]);
+  const follow = info?.decision.on ?? false;
+  const saved = own ? own === "on" : follow;
+  const pick = (m: "follow" | "on" | "off") => {
+    setOpen(false);
+    void setChatKvCache(m);
+    if (m === "off") toast("This chat's saved prompt cache was deleted, and it won't be saved.", "info");
+  };
+  const choices: { id: "follow" | "on" | "off"; label: string; hint: string }[] = [
+    { id: "follow", label: "Follow Settings", hint: `Settings → Server says ${follow ? "save" : "don't save"}${info?.drive === "ssd" ? " (this folder is on an SSD)" : info?.drive === "hdd" ? " (this folder is on a hard disk)" : ""}` },
+    { id: "on", label: "Save this chat", hint: "So it opens fast after a restart. Uses disk space and disk writes." },
+    { id: "off", label: "Never save this chat", hint: "Nothing of it is written, and what was saved is deleted." },
+  ];
+  const current = own ?? "follow";
+  return (
+    <div class="cache-menu-wrap" ref={ref}>
+      <button
+        class={`icon-btn sm ${saved ? "on" : ""}`}
+        title={`Prompt cache for this chat: ${saved ? "saved" : "not saved"}${own ? "" : " (follows Settings)"}`}
+        aria-label="Prompt cache for this chat"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={() => setOpen(!open)}
+      >
+        <Icon name="zap" size={14} />
+      </button>
+      {open && (
+        <div class="ctx-menu cache-menu" role="menu" aria-label="Prompt cache for this chat">
+          <div class="menu-title">Prompt cache on disk</div>
+          {choices.map((c) => (
+            <button key={c.id} role="menuitemradio" aria-checked={current === c.id} class={`menu-item ${current === c.id ? "sel" : ""}`} onClick={() => pick(c.id)}>
+              <span class="grow">
+                <span class="menu-name">{c.label}</span>
+                <span class="menu-sub">{c.hint}</span>
+              </span>
+              {current === c.id && <Icon name="check" size={13} />}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function ChatPanel() {
   const [menu, setMenu] = useState(false);
   const title = chat.value.messages.length ? chat.value.title : "New chat";
@@ -174,6 +241,7 @@ export function ChatPanel() {
           <Icon name="chevron" size={12} />
         </button>
         <span class="spacer" />
+        <CacheMenu />
         {chat.value.messages.length > 0 && (
           <button class="icon-btn sm" title="Export as Markdown" aria-label="Export chat as Markdown" onClick={() => void exportChat()}>
             <Icon name="save" size={14} />

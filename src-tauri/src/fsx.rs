@@ -154,7 +154,7 @@ fn ignored_change(p: &Path) -> bool {
     let names: Vec<String> = p.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
     names.iter().any(|s| matches!(s.as_str(), ".git" | "node_modules" | "target" | "__pycache__" | ".venv"))
         // the engine's saved prompt cache: large files written while a model runs
-        || names.windows(2).any(|w| w[0] == ".harness" && (w[1] == "kvcache" || w[1] == "chats"))
+        || names.windows(2).any(|w| w[0] == ".harness" && ["kvcache", "chats", "shots", "browser"].contains(&w[1].as_str()))
         || p.file_name().map(|n| n.to_string_lossy().ends_with(".tmp")).unwrap_or(false)
 }
 
@@ -338,18 +338,39 @@ pub fn fs_reveal(path: String) -> Result<(), String> {
     if !p.exists() {
         return Err("not found".into());
     }
+    let p = crate::util::plain(p);
     let mut c = std::process::Command::new("explorer");
     if p.is_file() {
-        c.arg(format!("/select,{}", p.display()));
+        // Explorer reads `/select,"path"` with the quotes around the path only. Rust would quote the whole argument when
+        // the path has a space in it ("/select,D:\My Files\a.txt"), and Explorer then opens the Documents folder instead.
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            c.raw_arg(select_arg(&p));
+        }
+        #[cfg(not(windows))]
+        c.arg(select_arg(&p));
     } else {
         c.arg(p);
     }
     c.spawn().map(|_| ()).map_err(|e| e.to_string())
 }
 
+/// The argument that makes Explorer open a folder with `path` selected.
+fn select_arg(path: &Path) -> String {
+    format!("/select,\"{}\"", path.display())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explorer_gets_the_path_in_quotes_not_the_whole_switch() {
+        assert_eq!(select_arg(Path::new(r"D:\Projects\MY SITE\index.html")), "/select,\"D:\\Projects\\MY SITE\\index.html\"");
+        // no space: the same shape, so one rule covers both
+        assert_eq!(select_arg(Path::new(r"D:\a\b.txt")), "/select,\"D:\\a\\b.txt\"");
+    }
 
     #[test]
     fn finds_files_by_letters_in_order() {

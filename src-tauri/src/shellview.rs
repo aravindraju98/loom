@@ -112,7 +112,7 @@ fn split_outside(s: &str, seps: &[char]) -> Vec<String> {
 }
 
 /// Words, split at white space outside quotes, with the quotes taken off.
-fn tokens(s: &str) -> Vec<String> {
+pub fn tokens(s: &str) -> Vec<String> {
     let mut out = vec![];
     let mut cur = String::new();
     let mut quote = None::<char>;

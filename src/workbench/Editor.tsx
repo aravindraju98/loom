@@ -15,7 +15,7 @@ import { bracketMatching, foldGutter, foldKeymap, indentOnInput, syntaxHighlight
 import { autocompletion, closeBrackets, closeBracketsKeymap, completionKeymap } from "@codemirror/autocomplete";
 import { getChunks, unifiedMergeView } from "@codemirror/merge";
 import { Icon } from "../icons";
-import { approvePlanDoc, attachments, busy, pendingPlan, planSaveHook, settingsOpen, toast } from "../state";
+import { approvePlanDoc, attachments, busy, chat, pendingPlan, planSaveHook, settingsOpen, toast } from "../state";
 import { FileIcon, fileKind } from "./fileIcons";
 import {
   active, closeFile, dirty, files, keepAgentChange, openFile, reloadFile, revertAgentChange, saveFile, setDirty, tabs,
@@ -309,6 +309,19 @@ function TabBar() {
   };
   return (
     <div class="tabbar" role="tablist" aria-label="Open files">
+      {(chat.value.messages.length > 0 || active.value === null) && (
+        <div
+          role="tab"
+          aria-selected={active.value === null}
+          tabIndex={active.value === null ? 0 : -1}
+          class={`ftab ftab-work ${active.value === null ? "on" : ""}`}
+          title="What the agent is doing, its plan and the files it changed"
+          onClick={() => (active.value = null)}
+        >
+          {busy.value ? <span class="work-dot run" aria-hidden="true" /> : <Icon name="activity" size={14} />}
+          <span class="ftab-name">Agent</span>
+        </div>
+      )}
       {list.map((tb) => {
         const on = tb.path === active.value;
         const isDirty = dirty.value.has(tb.path);

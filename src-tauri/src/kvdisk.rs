@@ -287,18 +287,30 @@ pub fn decision_for(s: &crate::store::Settings, dir: &Path, model_id: &str, byte
     (decide(&s.kv_disk, drive, disk, prefill_of(model_id)), drive, name)
 }
 
-/// The folder to start an engine with `--slot-save-path`, when the cache is on for this model (None when it is off),
-/// and a line for the engine log.
-pub fn engine_slot_dir(s: &crate::store::Settings, model_id: &str, bytes_per_token: f64) -> (Option<PathBuf>, String) {
+/// What an engine is started with so chats can save their prompt cache.
+pub struct SlotSetup {
+    pub dir: PathBuf,
+    /// whether chats that have no setting of their own save (the global rule: Settings, the drive, the speed)
+    pub default_on: bool,
+    /// a line for the engine log
+    pub line: String,
+}
+
+/// The folder to start an engine with `--slot-save-path`. It is given whether or not the global rule is on, because a
+/// chat can turn saving on for itself (slotcache.rs decides per chat); None only when the folder cannot be made.
+pub fn engine_slot_setup(s: &crate::store::Settings, model_id: &str, bytes_per_token: f64) -> Option<SlotSetup> {
     let dir = slots_dir(s);
     let (d, _, _) = decision_for(s, &dir, model_id, bytes_per_token);
-    if !d.on {
-        return (None, format!("[harness] prompt cache on disk: off. {}", d.reason));
-    }
     if let Err(e) = make_dir(&dir) {
-        return (None, format!("[harness] prompt cache on disk: off, cannot create {}: {e}", dir.display()));
+        crate::log::write("warn", "kvcache", &format!("cannot create {}: {e}", dir.display()), None, None);
+        return None;
     }
-    (Some(dir.clone()), format!("[harness] prompt cache on disk: {} (at most {} GB). {}", dir.display(), s.kv_disk_max_gb.max(1), d.reason))
+    let line = if d.on {
+        format!("[harness] prompt cache on disk: {} (at most {} GB). {}", dir.display(), s.kv_disk_max_gb.max(1), d.reason)
+    } else {
+        format!("[harness] prompt cache on disk: off for chats by default. {} A chat can turn it on for itself.", d.reason)
+    };
+    Some(SlotSetup { dir, default_on: d.on, line })
 }
 
 // ---------------------------------------------------------------------------------------------

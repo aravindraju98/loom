@@ -152,10 +152,12 @@ function KvDiskSection({ s, set, savedKey }: { s: Settings; set: <K extends keyo
         Saves each long chat's prompt cache in the open folder (.harness\kvcache\slots), so when you open the chat again,
         even after closing the app, the model goes on from it instead of reading the whole chat again. A chat is saved
         after a reply once it has grown by about 4,000 tokens, and when the model is unloaded or the app closes. Deleting
-        a chat deletes its saved cache. It adds nothing to the model's context: it only uses disk space and disk writes.
+        a chat deletes its saved cache. This is the default: each chat can choose for itself (the lightning icon in its
+        header: save, never save, or follow this). It adds nothing to the model's context: it only uses disk space and
+        disk writes.
       </div>
       <div class="grid2">
-        <label>Keep the cache on disk
+        <label>Default for chats
           <select value={s.kv_disk || "auto"} onChange={(e) => set("kv_disk", (e.target as HTMLSelectElement).value)}>
             <option value="auto">Auto: off on an SSD, on for a hard disk when faster</option>
             <option value="on">On{info?.drive === "ssd" ? " (not recommended on an SSD: write wear)" : ""}</option>

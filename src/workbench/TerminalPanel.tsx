@@ -4,7 +4,7 @@ import {
   AGENT_TAB, activeTerm, agentRuns, clearTerminal, closeTerminal, newTerminal, sendLine, setTermHeight, stopTerminal, termHeight, termOpen, terms,
 } from "../terminal";
 import { AgentRunsView } from "./AgentRunsView";
-import { promptFor } from "../terminalUtil";
+import { promptFor, walkHistory } from "../terminalUtil";
 
 /** Drag handle on the panel's top edge. */
 function HeightHandle() {
@@ -47,6 +47,8 @@ export function TerminalPanel() {
   const log = useRef<HTMLPreElement>(null);
   const [text, setText] = useState("");
   const [walk, setWalk] = useState(-1);
+  /** what was typed before Up was pressed: Down comes back to it */
+  const typed = useRef("");
   const stick = useRef(true);
 
   // follow the output unless the user scrolled up to read
@@ -76,11 +78,11 @@ export function TerminalPanel() {
       submit();
     } else if (e.key === "ArrowUp" || e.key === "ArrowDown") {
       e.preventDefault();
-      const n = t.history.length;
-      if (!n) return;
-      const next = e.key === "ArrowUp" ? (walk < 0 ? n - 1 : Math.max(0, walk - 1)) : walk < 0 ? -1 : walk + 1 >= n ? -1 : walk + 1;
+      const next = walkHistory(walk, e.key === "ArrowUp" ? -1 : 1, t.history.length);
+      if (next === walk) return;
+      if (walk < 0) typed.current = text;
       setWalk(next);
-      setText(next < 0 ? "" : t.history[next]);
+      setText(next < 0 ? typed.current : t.history[next]);
     } else if (e.key.toLowerCase() === "c" && e.ctrlKey && !e.shiftKey && !window.getSelection()?.toString()) {
       // a pipe has no Ctrl+C for the program: this ends the shell, and the next command starts a new one
       e.preventDefault();

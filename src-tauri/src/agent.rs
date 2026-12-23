@@ -32,7 +32,8 @@ pub(crate) struct RunCtl {
     /// every message the run produced, for headless callers
     transcript: Mutex<Vec<Value>>,
     /// notes the user sent while the run was working, read before the next model turn
-    nudges: Mutex<Vec<String>>,
+    /// notes from the user (text, and the skill picked with "/name")
+    nudges: Mutex<Vec<(String, Option<String>)>>,
     /// the chat the run answers in (background tasks report to it)
     chat_id: String,
     /// results of background tasks that ended during the run: (task id, message), read before the next model turn
@@ -89,6 +90,9 @@ pub struct RunArgs {
     /// check its own work before finishing (evals); None follows the setting
     #[serde(default)]
     pub verify: Option<bool>,
+    /// this chat's prompt cache on disk: "on", "off", or None to follow the setting (slotcache.rs)
+    #[serde(default)]
+    pub kv_cache: Option<String>,
 }
 
 /// What may run without asking (Cursor's auto-run mode and protections).
@@ -118,6 +122,8 @@ pub struct CallFacts<'a> {
     pub listed: bool,
     /// runs code the model wrote inside a browser: asks every time, whatever the mode or earlier answers
     pub always_ask: bool,
+    /// worth a question even when commands run by themselves (policy::caution)
+    pub caution: Option<&'a str>,
 }
 
 impl Gate<'_> {
@@ -149,9 +155,9 @@ impl Gate<'_> {
         }
         if c.name == "run_shell" {
             return match self.run_mode {
-                "auto" => None,
+                "auto" => c.caution.filter(|_| !c.listed).map(String::from),
                 "allowlist" if c.listed => None,
-                _ => Some(String::new()),
+                _ => Some(c.caution.unwrap_or_default().to_string()),
             };
         }
         if !c.builtin {
@@ -222,10 +228,45 @@ fn lazy_read_only(mcp: &Mcp, server: &str, tool: &str) -> bool {
     mcp.tool(server, tool).is_some_and(|t| t.read_only) || playwright::is_read_only(tool)
 }
 
+/// A browser tool told the model it saved a picture to a file (`[Screenshot of viewport](./shot1.png)`). Such a file is in
+/// the browser server's own folder, not in the workspace, so read_file, glob and a search of the disk find nothing: a model
+/// that is not told hunts for it (seven calls and half a minute, in one chat). Say where it is and what to do instead.
+fn saved_picture_note(text: &str, no_picture_came_back: bool, vision: bool) -> Option<String> {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| regex::Regex::new(r"(?i)\[(?:screenshot|image|picture)[^\]]*\]\(\.?/?[^)\s]+\.(?:png|jpe?g|webp)\)").unwrap());
+    if !no_picture_came_back {
+        return None;
+    }
+    let link = re.find(text)?.as_str();
+    // saved in the project (playwright::in_project): read_file shows it
+    let path = link.rsplit_once("](")?.1.trim_end_matches(')').trim_start_matches("./").replace('\\', "/");
+    if vision && path.starts_with(playwright::OUT_DIR) {
+        return Some(format!("[Harness: the picture is saved as {path}; read_file with that path shows it.]"));
+    }
+    let browser = crate::store::data_dir().join("browser");
+    let next = if vision {
+        "Call browser_take_screenshot again without a filename to get the picture itself, or use the screenshot tool"
+    } else {
+        "The loaded model cannot read images anyway: use browser_snapshot (the page as text) instead"
+    };
+    Some(format!(
+        "[Harness: that picture was saved to a file in the browser server's own folder ({}), not in your workspace, so read_file and glob will not find it: do not search for it. {next}.]",
+        browser.display()
+    ))
+}
+
 /// What an MCP tool returned, as a tool message: its text, and its pictures kept as files for the next request
 /// (see shots.rs). The picture itself is not put in the tool message.
-fn mcp_result(o: crate::mcp::CallOut, chat: &str, vision: bool, max_out: usize) -> (bool, String, Option<Value>) {
+fn mcp_result(o: crate::mcp::CallOut, ws: &str, chat: &str, vision: bool, max_out: usize) -> (bool, String, Option<Value>) {
     let mut text = trunc_out(o.text, max_out);
+    if let Some(note) = saved_picture_note(&text, o.images.is_empty(), vision) {
+        text.push_str("\n\n");
+        text.push_str(&note);
+    }
+    if let Some(note) = playwright::console_hint(&text) {
+        text.push_str("\n\n");
+        text.push_str(&note);
+    }
     let mut names: Vec<String> = vec![];
     if !o.images.is_empty() {
         if !vision {
@@ -235,7 +276,7 @@ fn mcp_result(o: crate::mcp::CallOut, chat: &str, vision: bool, max_out: usize) 
             ));
         }
         for im in o.images.iter().filter(|_| vision) {
-            match shots::save(chat, &im.mime, &im.data) {
+            match shots::save(std::path::Path::new(ws), chat, &im.mime, &im.data) {
                 Ok(n) => names.push(n),
                 Err(e) => text.push_str(&format!("\n[a picture was not kept: {e}]")),
             }
@@ -361,12 +402,22 @@ fn image_parts(m: &Value) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+/// What the model is told when the user started the message with "/name" (a skill). It goes out with the message but
+/// is not part of its text, so the chat shows, and "edit" puts back, what the user typed.
+fn skill_note(m: &Value) -> Option<String> {
+    let name = m["ui"]["skill"].as_str().filter(|s| m["role"] == "user" && !s.is_empty())?;
+    Some(format!("(The user picked the skill \"{name}\" with /{name}. Before anything else, call use_skill with name \"{name}\", then follow its instructions for this request.)"))
+}
+
 fn strip_for_send(m: &Value) -> Value {
     let elided = context::is_elided(m).then(|| context::stub(m));
     let images = if m["role"] == "user" { image_parts(m) } else { vec![] };
     let mut m = m.clone();
     if let Some(s) = elided {
         m["content"] = json!(s);
+    }
+    if let Some(note) = skill_note(&m) {
+        m["content"] = json!(format!("{}\n\n{note}", m["content"].as_str().unwrap_or("")));
     }
     if !images.is_empty() {
         // text first, then the pictures: the form every vision server accepts
@@ -383,6 +434,19 @@ fn strip_for_send(m: &Value) -> Value {
         }
     }
     m
+}
+
+/// The message as this engine should get it. PolyStrata's template keeps the thinking of earlier answers in the prompt,
+/// and its server puts back what a client leaves out only from memory, which a restart loses: the prompt then differs
+/// from the saved cache at the first answer and the whole chat is read again. So the thinking is sent back to it.
+fn for_engine(m: &Value, keeps_thinking: bool) -> Value {
+    let mut out = strip_for_send(m);
+    if keeps_thinking && m["role"] == "assistant" {
+        if let Some(r) = m["reasoning_content"].as_str().filter(|r| !r.is_empty()) {
+            out["reasoning_content"] = json!(r);
+        }
+    }
+    out
 }
 
 pub const CANCELLED_TOOL: &str = "Cancelled by the user before this tool ran.";
@@ -628,7 +692,7 @@ pub fn workspace_prompt(ws: &str, shell: &str) -> String {
         "Workspace folder: {ws}\nShell: {shell}.\n\n\
 Looking: use list_dir, glob, grep and read_file: they are instant and need no approval. Use run_shell only for what they cannot do (build, test, git, run a program). Do not look at the same folder again when nothing has changed.\n\n\
 Changing: use edit_file (or edit_lines with line numbers from read_file) on existing files; never rewrite a whole file to change a few lines, and keep old_string short. For a big file, read_file with outline=true first, then read only the part you need. Large new files: write the first part, then write_file with append=true for each next part (about 150 lines per call).\n\n\
-Running: for a long command (a build, a test suite, a server, a big download) use run_shell with background=true: it returns at once and you are given the result when it ends. When a website or API refuses requests (HTTP 429 or 503), wait once before retrying, or run the work in the background; do not poll it step after step.\n\n\
+Running: for a long command (a build, a test suite, a server, a big download) use run_shell with background=true: it returns at once and you are given the result when it ends. When a website or API refuses requests (HTTP 429 or 503), wait once before retrying, or run the work in the background; do not poll it step after step. Stop a server you started with task_stop once you are done with it, unless the user wants it left running.\n\n\
 Working:\n\
 - Get a thin version working end to end first and run it once; then improve it. Check a change on one example, not by tuning against several.\n\
 - Put calls that do not depend on each other in the same turn.\n\
@@ -676,21 +740,51 @@ struct Pending {
     builtin: bool,
 }
 
-/// Same tool + same arguments this many times in one run means the model is stuck.
+/// The same call this many times in a row means the model is stuck. Any other call in between and it may run again.
 const REPEAT_LIMIT: usize = 2;
+/// For a tool of an MCP server that only looks: what it looks at (a web page, a service) can change by itself.
+const REPEAT_LIMIT_MCP_LOOK: usize = 5;
+/// And for one that acts: pressing a key or clicking "next" many times over is progress, not a loop.
+const REPEAT_LIMIT_MCP_ACT: usize = 20;
 
-/// Counts identical calls. A count only holds while nothing changed in between: after a successful edit (or any
-/// other call that changes things), running the same test again is the point, not a loop.
+/// A tool of an MCP server: through mcp_call, or offered by its own name (server__tool).
+fn is_mcp(name: &str, builtin: bool) -> bool {
+    name == "mcp_call" || (!builtin && name.contains("__"))
+}
+
+/// How many times in a row this same call may be made.
+fn repeat_limit(name: &str, args: &Value, builtin: bool, mcp_read_only: &HashSet<String>) -> usize {
+    match (is_mcp(name, builtin), makes_changes(name, args, builtin, mcp_read_only)) {
+        (false, _) => REPEAT_LIMIT,
+        (true, false) => REPEAT_LIMIT_MCP_LOOK,
+        (true, true) => REPEAT_LIMIT_MCP_ACT,
+    }
+}
+
+/// What the model is told when a call is refused as a repeat (`times`: how often it was made before).
+fn repeat_refusal(name: &str, args: &Value, builtin: bool, times: usize) -> String {
+    if is_mcp(name, builtin) {
+        let tool = if name == "mcp_call" { target(args).1 } else { name };
+        format!("You already called {tool} with these exact arguments {times} times in a row, so this one was not run. Do something different, or answer the user with what you have.")
+    } else {
+        format!("You already called {name} with these exact arguments {times} times in a row; the result will not change. Try a different approach or answer the user.")
+    }
+}
+
+/// Counts the same call made in a row, and how often each folder or file was looked at. The looks only count while
+/// nothing changed in between: after a successful edit (or any other call that changes things) looking again is right.
 #[derive(Default)]
 pub struct RepeatGuard {
     /// bumped by every successful call that changes state
     epoch: usize,
-    /// call key -> (times called, epoch after its last call)
+    /// place looked at -> (times, epoch of the last look)
     seen: HashMap<String, (usize, usize)>,
+    /// the latest call, and how many times in a row it was made
+    row: (String, usize),
 }
 
 impl RepeatGuard {
-    /// Count a call before it runs; returns how many times it has now been made since the last change.
+    /// Count a look at a place; returns how many times it has now been looked at since the last change.
     pub fn count(&mut self, key: &str) -> usize {
         let e = self.seen.entry(key.to_string()).or_insert((0, self.epoch));
         if e.1 != self.epoch {
@@ -699,13 +793,18 @@ impl RepeatGuard {
         e.0 += 1;
         e.0
     }
+    /// Count a call before it runs; returns how many times in a row it has now been made.
+    pub fn in_a_row(&mut self, key: &str) -> usize {
+        if self.row.0 != key {
+            self.row = (key.to_string(), 0);
+        }
+        self.row.1 += 1;
+        self.row.1
+    }
     /// Record a finished call; `changed` when it succeeded and may have changed files or other state.
-    pub fn done(&mut self, key: &str, changed: bool) {
+    pub fn done(&mut self, changed: bool) {
         if changed {
             self.epoch += 1;
-        }
-        if let Some(e) = self.seen.get_mut(key) {
-            e.1 = self.epoch;
         }
     }
 }
@@ -725,20 +824,33 @@ fn makes_changes(name: &str, args: &Value, builtin: bool, mcp_read_only: &HashSe
     }
 }
 
-/// How many times the same folder or file may be looked at, since something last changed, before another look at only
-/// places already seen is refused.
+/// How many times the same folder or file may be looked at, since something last changed, before another look is
+/// remarked on (or refused, see LookCheck::settle).
 const LOOK_LIMIT: usize = 2;
 
 /// What the guard has to say about a call that looks at folders or files (`list_dir`, `read_file`, or a shell command
 /// that only looks: see shellview.rs).
 #[derive(Default, Debug, PartialEq, Eq)]
 pub struct LookCheck {
-    /// every place it looks at was already seen more than LOOK_LIMIT times and nothing changed: it is not run
+    /// every place it looks at was already seen more than LOOK_LIMIT times and nothing changed: not run when it is also the same call again and again (see settle)
     pub refuse: Option<String>,
     /// some places were seen many times already: added to the result
     pub note: Option<String>,
     /// a shell command that only looked: use the dedicated tools instead (added to the result)
     pub hint: Option<String>,
+}
+
+impl LookCheck {
+    /// A look at places seen before is refused only when it is the very same call too many times in a row. After any
+    /// other call it runs, and the model is told that it has seen this already.
+    fn settle(mut self, in_a_row: usize) -> Self {
+        if in_a_row <= REPEAT_LIMIT {
+            if let Some(why) = self.refuse.take() {
+                self.note = Some(format!("[Harness: {why}]"));
+            }
+        }
+        self
+    }
 }
 
 /// Count what a call looks at, and judge it. Places are counted across `list_dir`, `read_file` and shell commands alike
@@ -773,7 +885,7 @@ pub fn look_check(name: &str, args: &Value, seen: &mut RepeatGuard) -> LookCheck
     let names = |v: &[&str]| v.iter().map(|p| if *p == "." { "the workspace folder" } else { *p }).collect::<Vec<_>>().join(", ");
     if !places.is_empty() && again.len() == places.len() {
         c.refuse = Some(format!(
-            "You already looked at {} more than {LOOK_LIMIT} times and nothing has changed since, so this would show the same thing. Use what you already have, or look somewhere new.",
+            "You already looked at {} more than {LOOK_LIMIT} times and nothing has changed since, so this shows the same thing. Use what you already have, or look somewhere new.",
             names(&again)
         ));
     } else if !again.is_empty() {
@@ -1068,12 +1180,17 @@ async fn run_loop(app: AppHandle, a: RunArgs, ctl: Arc<RunCtl>, run: &trace::Run
     let mut fails = FailStreak::default();
     let verify_on = a.use_tools && ws.is_some() && a.verify.unwrap_or(perms.verify_work);
     let mut verify = crate::verify::State::default();
+    let mut wrap = crate::wrapup::State::default();
+    let run_started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
     for turn in 0..a.max_turns.max(1) {
         // the harness's own check of the changes, when this turn runs one (see below)
         let mut verify_call: Option<String> = None;
         // the user steered while the model worked: their note goes in before the next turn
-        for text in std::mem::take(&mut *ctl.nudges.lk()) {
-            let um = json!({"role":"user","content":text,"ui":{"nudge":true}});
+        for (text, skill) in std::mem::take(&mut *ctl.nudges.lk()) {
+            let mut um = json!({"role":"user","content":text,"ui":{"nudge":true}});
+            if let Some(s) = skill {
+                um["ui"]["skill"] = json!(s);
+            }
             run.event("nudge", json!({"chars": text.len()}));
             msgs.push(um.clone());
             emit_msg(&app, &ctl, &a.run_id, &um);
@@ -1143,12 +1260,14 @@ async fn run_loop(app: AppHandle, a: RunArgs, ctl: Arc<RunCtl>, run: &trace::Run
         // the newest pictures a tool returned ride along as a user message that is built here and never stored
         let with_shots;
         let live: &[Value] = if msgs[start..].iter().any(|m| m["ui"]["shots"].is_array()) {
-            with_shots = shots::inject(&msgs[start..], &a.chat_id, vision);
+            with_shots = shots::inject(&msgs[start..], std::path::Path::new(&a.workspace), &a.chat_id, vision);
             &with_shots
         } else {
             &msgs[start..]
         };
-        send.extend(context::wire(live, &strip_for_send));
+        // PolyStrata keeps each answer's thinking in the prompt (see for_engine)
+        let thinks = ep.engine == "polystrata";
+        send.extend(context::wire(live, &|m| for_engine(m, thinks)));
         let mut body = json!({
             "model": ep.model, "messages": send, "stream": true,
             "stream_options": {"include_usage": true}, "temperature": a.temperature,
@@ -1156,7 +1275,7 @@ async fn run_loop(app: AppHandle, a: RunArgs, ctl: Arc<RunCtl>, run: &trace::Run
         if ep.local {
             body["cache_prompt"] = json!(true);
             // the chats' saved caches are kept in llama-server's slot 0: the request runs there
-            if let Some(id) = crate::slotcache::slot_for_request().filter(|_| ep.engine == "llama") {
+            if let Some(id) = crate::slotcache::slot_for_request(a.kv_cache.as_deref()).filter(|_| ep.engine == "llama") {
                 body["id_slot"] = json!(id);
             }
         }
@@ -1172,7 +1291,7 @@ async fn run_loop(app: AppHandle, a: RunArgs, ctl: Arc<RunCtl>, run: &trace::Run
 
         if ep.local {
             // a chat opened again (another day, after a reload): its saved cache goes back into the engine first
-            crate::slotcache::before_request(&a.chat_id).await;
+            crate::slotcache::before_request(&a.chat_id, a.kv_cache.as_deref()).await;
         }
         let started = Instant::now();
         let mut attempt = 0;
@@ -1299,6 +1418,20 @@ async fn run_loop(app: AppHandle, a: RunArgs, ctl: Arc<RunCtl>, run: &trace::Run
                 _ => None,
             };
             let Some(plan) = due else {
+                // left open: unticked plan steps, or a server this run started (not in plan or ask mode, which only look)
+                if !plan_mode && !ask_mode && !ctl.is_cancelled() && turn + 2 < a.max_turns && known.contains("task_stop") {
+                    let servers: Vec<(String, String)> = crate::bgtasks::bg_list(a.chat_id.clone())
+                        .into_iter()
+                        .filter(|t| t.running && t.started_ms >= run_started && crate::wrapup::is_server(&t.command))
+                        .map(|t| (t.id, t.command))
+                        .collect();
+                    if let Some(note) = wrap.note(&servers) {
+                        run.event("wrapup", json!({"servers": servers.len()}));
+                        msgs.push(note.clone());
+                        emit_msg(&app, &ctl, &a.run_id, &note);
+                        continue;
+                    }
+                }
                 return Ok("done");
             };
             let (id, call_args, vm) = crate::verify::step(&plan);
@@ -1317,7 +1450,7 @@ async fn run_loop(app: AppHandle, a: RunArgs, ctl: Arc<RunCtl>, run: &trace::Run
         macro_rules! flush_batch {
             () => {
                 for (p, d) in batch.finish().await {
-                    let Pending { id, name, args, key, builtin } = p;
+                    let Pending { id, name, args, builtin, .. } = p;
                     let batch::Done { ok, output, extra, ms } = d;
                     // pictures a tool returned are kept as files; the tool message only names them
                     let shots_made = extra.as_ref().and_then(|x| x.get("shots").cloned());
@@ -1326,8 +1459,11 @@ async fn run_loop(app: AppHandle, a: RunArgs, ctl: Arc<RunCtl>, run: &trace::Run
                         cancelled = true;
                     }
                     plan_submitted |= ok && name == "submit_plan";
-                    fails.record(ok, &output);
-                    seen.done(&key, ok && makes_changes(&name, &args, builtin, &mcp_ro));
+                    // a command that ran and exited with an error is shown as failed, but it is not the model going in
+                    // circles (tests fail while they are being fixed), and it may have changed something
+                    let ran = ok || (name == "run_shell" && tools::shell_exit(&output).is_some());
+                    fails.record(ran, &output);
+                    seen.done(ran && makes_changes(&name, &args, builtin, &mcp_ro));
                     let args_short: String = args.to_string().chars().take(400).collect();
                     run.event(
                         "tool",
@@ -1352,7 +1488,10 @@ async fn run_loop(app: AppHandle, a: RunArgs, ctl: Arc<RunCtl>, run: &trace::Run
                         }
                     }
                     match extra {
-                        Some(x) if x.get("plan").is_some() => ui["plan"] = x["plan"].clone(),
+                        Some(x) if x.get("plan").is_some() => {
+                            wrap.plan(&x["plan"]);
+                            ui["plan"] = x["plan"].clone();
+                        }
                         Some(x) if x.get("plan_doc").is_some() => ui["plan_doc"] = x["plan_doc"].clone(),
                         Some(x) => ui["change"] = x,
                         None => {}
@@ -1379,17 +1518,16 @@ async fn run_loop(app: AppHandle, a: RunArgs, ctl: Arc<RunCtl>, run: &trace::Run
             }
             let key = format!("{name}\u{1}{args}");
             // Anything but a read waits for the reads before it to be recorded (it may depend on what they found, and a
-            // read after it must see its change). So does a repeat of a call still waiting: the repeat is counted
-            // and its answer can say "unchanged".
+            // read after it must see its change). So does a repeat of a call still waiting: its answer can say "unchanged".
             let parallel = batch::is_parallel_read(&name);
             if !parallel || batch.any(|p| p.key == key) {
                 flush_batch!();
             }
             ev(&app, &a.run_id, "tool_start", json!({"call_id":id,"name":name,"args":args}));
             let t0 = Instant::now();
-            let n_seen = seen.count(&key);
+            let n_seen = seen.in_a_row(&key);
             // what it looks at, counted across list_dir, read_file and shell commands that only look
-            let look = if args.is_object() { look_check(&name, &args, &mut seen) } else { LookCheck::default() };
+            let look = if args.is_object() { look_check(&name, &args, &mut seen).settle(n_seen) } else { LookCheck::default() };
             let builtin = tools::is_builtin(&name);
             // a file tool on a path outside the workspace: the user decides first (external-file protection), then
             // the tool may use that path for the rest of the run
@@ -1416,6 +1554,9 @@ async fn run_loop(app: AppHandle, a: RunArgs, ctl: Arc<RunCtl>, run: &trace::Run
                 (Some(c), true) if args.is_object() => Some(tools::plan(&name, &args, c).map(|ch| ch.preview())),
                 _ => None,
             };
+            if ["mcp_call", "discover_tools"].contains(&name.as_str()) {
+                mcp.use_project(&a.workspace).await;
+            }
             // an optional server's tool: it must exist (the server is started to find out) before anyone is asked about it
             let lazy_err: Option<String> = if name == "mcp_call" && args.is_object() && known.contains(&name) && !outside_denied {
                 let (s, t) = target(&args);
@@ -1444,8 +1585,8 @@ async fn run_loop(app: AppHandle, a: RunArgs, ctl: Arc<RunCtl>, run: &trace::Run
                 (false, if ctl.is_cancelled() { CANCELLED_TOOL.to_string() } else { DENIED.to_string() }, None)
             } else if let Some(msg) = &look.refuse {
                 (false, msg.clone(), None)
-            } else if n_seen > REPEAT_LIMIT {
-                (false, format!("You already called {name} with these exact arguments {} times; the result will not change. Try a different approach or answer the user.", n_seen - 1), None)
+            } else if n_seen > repeat_limit(&name, &args, builtin, &mcp_ro) {
+                (false, repeat_refusal(&name, &args, builtin, n_seen - 1), None)
             } else if let Some(e) = &lazy_err {
                 (false, e.clone(), None)
             } else if (plan_mode || ask_mode) && name == "mcp_call" && !lazy_read_only(&mcp, target(&args).0, target(&args).1) {
@@ -1473,6 +1614,7 @@ async fn run_loop(app: AppHandle, a: RunArgs, ctl: Arc<RunCtl>, run: &trace::Run
                 let dangerous = name == "run_shell" && policy::is_dangerous(cmd);
                 let trusted = perms.trusted.contains(&policy::trust_key(&gate_name, &a.workspace));
                 let outside_cmd = (name == "run_shell").then(|| policy::outside_reason(cmd, &a.workspace)).flatten();
+                let caution = (name == "run_shell").then(|| policy::caution(cmd)).flatten();
                 let paths = ["path", "from", "to"].iter().filter_map(|k| args[*k].as_str()).collect::<Vec<_>>();
                 let facts = CallFacts {
                     name: &gate_name,
@@ -1482,14 +1624,17 @@ async fn run_loop(app: AppHandle, a: RunArgs, ctl: Arc<RunCtl>, run: &trace::Run
                     dangerous,
                     dotfile: builtin && paths.iter().any(|p| is_dotfile(p) && !(plan_mode && is_plan_file(p))),
                     allowed: trusted || agent.always.lk().contains(&(a.chat_id.clone(), gate_name.clone())),
-                    listed: name == "run_shell" && policy::allowed_by(cmd, &perms.shell_allow),
+                    listed: name == "run_shell" && policy::allowed_by(cmd, &perms.shell_allow, &a.workspace),
                     always_ask,
+                    caution: caution.as_deref(),
                 };
                 // asked already about the outside path: one question per call
                 let ask = if outside_asked { None } else { gate.check(&facts) };
                 let mut preview = planned.as_ref().and_then(|p| p.as_ref().ok()).cloned();
                 if name == "run_shell" {
-                    preview = Some(json!({"kind":"shell","command":cmd,"dangerous":dangerous,"prefix":policy::suggest_prefix(cmd)}));
+                    preview = Some(
+                        json!({"kind":"shell","command":cmd,"dangerous":dangerous,"prefix":policy::suggest_prefix(cmd, &perms.shell_allow, &a.workspace)}),
+                    );
                 }
                 if always_ask && preview.is_none() {
                     preview = Some(json!({"kind":"mcp"}));
@@ -1542,22 +1687,30 @@ async fn run_loop(app: AppHandle, a: RunArgs, ctl: Arc<RunCtl>, run: &trace::Run
                         None => json!({}),
                     };
                     match mcp.call_lazy(s, t, inner).await {
-                        Ok(o) => mcp_result(o, &a.chat_id, vision, tier.max_out()),
+                        Ok(o) => mcp_result(o, &a.workspace, &a.chat_id, vision, tier.max_out()),
                         Err(e) => (false, e, None),
                     }
                 } else if builtin {
                     match &tctx {
                         // it passed every check above: start it and carry on with the next call
                         Some(c) if parallel => {
-                            let (ctx, tool, targs) = (c.clone(), name.clone(), args.clone());
+                            let (ctx, tool, targs, note) = (c.clone(), name.clone(), args.clone(), look.note.clone());
                             running = Some(tokio::spawn(async move {
                                 let t = Instant::now();
-                                let r = tools::run(&tool, &targs, &ctx).await;
+                                let mut r = tools::run(&tool, &targs, &ctx).await;
+                                // a folder seen many times already: say so
+                                if let (Ok(o), Some(n)) = (&mut r, note) {
+                                    o.text.push_str(&format!("\n\n{n}"));
+                                }
                                 (r, t.elapsed().as_millis() as u64)
                             }));
                             (true, String::new(), None)
                         }
                         Some(c) => match tools::run(&name, &args, c).await {
+                            Ok(o) if name == "run_shell" => {
+                                let (ok, text) = tools::shell_result(cmd, o.text);
+                                (ok, text, o.ui)
+                            }
                             Ok(o) => (true, o.text, o.ui),
                             Err(e) => (false, e, None),
                         },
@@ -1565,13 +1718,13 @@ async fn run_loop(app: AppHandle, a: RunArgs, ctl: Arc<RunCtl>, run: &trace::Run
                     }
                 } else {
                     match mcp.call(&name, args.clone()).await {
-                        Ok(o) => mcp_result(o, &a.chat_id, vision, tier.max_out()),
+                        Ok(o) => mcp_result(o, &a.workspace, &a.chat_id, vision, tier.max_out()),
                         Err(e) => (false, e, None),
                     }
                 }
             };
             // a shell command that only looked: say what to use instead; places seen too often: say so
-            if ok && running.is_none() {
+            if (ok || (name == "run_shell" && tools::shell_exit(&output).is_some())) && running.is_none() {
                 for extra_line in [&look.hint, &look.note].into_iter().flatten() {
                     output.push_str("\n\n");
                     output.push_str(extra_line);
@@ -1666,7 +1819,7 @@ pub(crate) async fn run_headless(app: &AppHandle, args: RunArgs) -> (Result<&'st
 /// Add a note to a running run: the model reads it before its next step. Fails when the run has ended,
 /// so the caller can send it as a normal message instead.
 #[tauri::command]
-pub fn agent_nudge(agent: State<'_, Agent>, run_id: String, text: String) -> Result<(), String> {
+pub fn agent_nudge(agent: State<'_, Agent>, run_id: String, text: String, skill: Option<String>) -> Result<(), String> {
     let text = text.trim().to_string();
     if text.is_empty() {
         return Err("empty note".into());
@@ -1676,7 +1829,7 @@ pub fn agent_nudge(agent: State<'_, Agent>, run_id: String, text: String) -> Res
     if c.is_cancelled() {
         return Err("the run was stopped".into());
     }
-    c.nudges.lk().push(text);
+    c.nudges.lk().push((text, skill));
     Ok(())
 }
 
@@ -1724,8 +1877,10 @@ pub fn permission_reply(
             "prefix" => {
                 if let Some(p) = prefix.map(|p| p.trim().to_string()).filter(|p| !p.is_empty()) {
                     let mut s = crate::store::load_settings();
-                    if !s.shell_allow.iter().any(|x| x.eq_ignore_ascii_case(&p)) {
-                        s.shell_allow.push(p);
+                    let new: Vec<String> =
+                        p.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty() && !s.shell_allow.iter().any(|x| x.eq_ignore_ascii_case(l))).collect();
+                    if !new.is_empty() {
+                        s.shell_allow.extend(new);
                         let _ = crate::store::patch_settings(&json!({"shell_allow": s.shell_allow}));
                     }
                 }
@@ -1741,6 +1896,13 @@ pub fn permission_reply(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn thinking_goes_back_only_to_an_engine_that_keeps_it() {
+        let m = json!({"role":"assistant","content":"done","reasoning_content":"hm","ui":{"ok":true}});
+        assert_eq!(for_engine(&m, true), json!({"role":"assistant","content":"done","reasoning_content":"hm"}));
+        assert_eq!(for_engine(&m, false), json!({"role":"assistant","content":"done"}));
+    }
+
+    #[test]
     fn auto_run_asks_only_outside_the_workspace() {
         let auto = Gate { run_mode: "auto", protect_external: true, protect_delete: true, protect_dotfiles: true, protect_mcp: true, ask_file_edits: false };
         let shell = |cmd_outside: Option<&'static str>| CallFacts { name: "run_shell", builtin: true, risky: true, outside: cmd_outside, ..Default::default() };
@@ -1755,6 +1917,10 @@ mod tests {
         assert!(auto.check(&CallFacts { name: "delete_file", builtin: true, risky: true, ..Default::default() }).is_some());
         assert!(auto.check(&edit(true)).is_some());
         assert!(auto.check(&CallFacts { name: "mcp_write", risky: true, ..Default::default() }).is_some());
+        // a folder delete or a new package asks in Auto too, unless the user put the command on the allow list
+        let del = CallFacts { caution: Some("This deletes folders"), ..shell(None) };
+        assert!(auto.check(&del).unwrap().contains("deletes"));
+        assert_eq!(auto.check(&CallFacts { listed: true, ..del }), None);
         // protections off: outside the workspace is like inside
         let open = Gate { protect_external: false, protect_mcp: false, ..auto };
         assert_eq!(open.check(&shell(Some("it uses C:\\x"))), None);
@@ -1793,6 +1959,20 @@ mod tests {
         for bad in ["src/main.rs", ".harness/plans/x.txt", ".harness/plans/../x.md", ".harness/plans/sub/x.md", ".harness/settings.md", "/etc/x.md", ""] {
             assert!(!is_plan_file(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_picked_skill_is_named_to_the_model() {
+        let png = "data:image/png;base64,iVBORw0KGgo=";
+        let sent = strip_for_send(&json!({"role":"user","content":"/docs write it","ui":{"skill":"docs"}}));
+        let text = sent["content"].as_str().unwrap();
+        assert!(text.starts_with("/docs write it\n\n") && text.contains("call use_skill with name \"docs\""), "{text}");
+        assert!(sent.get("ui").is_none());
+        // with a picture, the note stays in the text part
+        let sent = strip_for_send(&json!({"role":"user","content":"/docs this","ui":{"skill":"docs","images":[png]}}));
+        assert!(sent["content"][0]["text"].as_str().unwrap().contains("use_skill"));
+        // only the user picks skills
+        assert_eq!(strip_for_send(&json!({"role":"assistant","content":"hi","ui":{"skill":"docs"}}))["content"], "hi");
     }
 
     #[test]
@@ -1904,23 +2084,37 @@ mod tests {
     }
 
     #[test]
-    fn the_same_call_after_an_edit_is_not_a_repeat() {
+    fn the_same_call_may_run_again_after_any_other_call() {
         let mut g = RepeatGuard::default();
-        let run = "run_shell\u{1}python t.py";
-        for _ in 0..2 {
-            assert!(g.count(run) <= REPEAT_LIMIT);
-            g.done(run, true);
+        for _ in 0..REPEAT_LIMIT {
+            assert!(g.in_a_row("run_shell python t.py") <= REPEAT_LIMIT);
         }
-        // a third identical run with nothing changed in between: refused
-        assert!(g.count(run) > REPEAT_LIMIT);
-        // ...but after a successful edit it is the point of the edit
-        g.done("edit_file\u{1}x", true);
-        assert_eq!(g.count(run), 1);
-        // a failed edit changed nothing
-        g.done(run, true);
-        g.count(run);
-        g.done("edit_file\u{1}y", false);
-        assert_eq!(g.count(run), 3);
+        assert!(g.in_a_row("run_shell python t.py") > REPEAT_LIMIT, "a third time in a row: refused");
+        assert_eq!(g.in_a_row("read_file a"), 1);
+        assert_eq!(g.in_a_row("run_shell python t.py"), 1, "one other call in between: it runs");
+    }
+
+    /// The calls of the saved chat whose last screenshot was refused: the window was resized before each one.
+    #[test]
+    fn an_mcp_call_may_repeat_more_often() {
+        let ro: HashSet<String> = ["playwright__browser_take_screenshot".to_string()].into();
+        let mut g = RepeatGuard::default();
+        for _ in 0..10 {
+            assert_eq!(g.in_a_row("shot"), 1);
+            assert_eq!(g.in_a_row("resize"), 1);
+        }
+        // the same call back to back is still stopped, only later than for Harness's own tools
+        let shot = json!({"server":"playwright","tool":"browser_take_screenshot","arguments":{"scale":"css"}});
+        let limit = repeat_limit("mcp_call", &shot, false, &ro);
+        assert_eq!(limit, REPEAT_LIMIT_MCP_LOOK);
+        assert!((0..=limit).map(|_| g.in_a_row("shot")).last().unwrap() > limit);
+        // a key may be pressed many times
+        let press = json!({"server":"playwright","tool":"browser_press_key","arguments":{"key":"ArrowRight"}});
+        assert_eq!(repeat_limit("mcp_call", &press, false, &ro), REPEAT_LIMIT_MCP_ACT);
+        // tools offered by their own name count the same way
+        assert_eq!(repeat_limit("playwright__browser_take_screenshot", &json!({}), false, &ro), REPEAT_LIMIT_MCP_LOOK);
+        assert_eq!(repeat_limit("grep", &json!({}), true, &ro), REPEAT_LIMIT);
+        assert!(repeat_refusal("mcp_call", &shot, false, 5).contains("browser_take_screenshot"));
     }
 
     #[test]
@@ -1957,9 +2151,9 @@ mod look_tests {
     /// One call as the loop makes it: counted by key and by what it looks at, then recorded as done (these only look).
     fn step(seen: &mut RepeatGuard, name: &str, args: Value) -> LookCheck {
         let key = format!("{name}{args}");
-        seen.count(&key);
+        seen.in_a_row(&key);
         let look = look_check(name, &args, seen);
-        seen.done(&key, false);
+        seen.done(false);
         look
     }
     fn shell(cmd: &str) -> Value {
@@ -2016,10 +2210,29 @@ mod look_tests {
         }
         assert!(look_check("run_shell", &shell("Get-ChildItem src"), &mut s).refuse.is_some(), "listed again and again with nothing changed");
         // the model changes a file: what is in the folder may be different now
-        s.count("edit");
-        s.done("edit", true);
+        s.done(true);
         let l = look_check("run_shell", &shell("Get-ChildItem src"), &mut s);
         assert!(l.refuse.is_none() && l.note.is_none(), "after a change it may look again: {l:?}");
+    }
+
+    #[test]
+    fn looking_again_after_another_call_runs_with_a_remark() {
+        let mut s = RepeatGuard::default();
+        let mut l = LookCheck::default();
+        for _ in 0..3 {
+            for p in ["src", "docs"] {
+                let n = s.in_a_row(p);
+                l = look_check("list_dir", &json!({ "path": p }), &mut s).settle(n);
+                assert!(l.refuse.is_none(), "{l:?}");
+            }
+        }
+        assert!(l.note.is_some_and(|n| n.contains("already looked at docs")));
+        // the very same call three times in a row is refused
+        for _ in 0..2 {
+            s.in_a_row("docs");
+        }
+        let n = s.in_a_row("docs");
+        assert!(look_check("list_dir", &json!({ "path": "docs" }), &mut s).settle(n).refuse.is_some());
     }
 
     #[test]
@@ -2146,14 +2359,14 @@ mod lazy_tests {
     #[test]
     fn a_picture_from_a_tool_is_kept_as_a_file_and_the_message_names_it() {
         let o = crate::mcp::CallOut { text: "taken".into(), images: vec![crate::mcp::Image { mime: "image/png".into(), data: shots::encode_b64(b"png") }] };
-        let (ok, text, extra) = mcp_result(o.clone(), "agent-test", true, 10_000);
+        let (ok, text, extra) = mcp_result(o.clone(), "", "agent-test", true, 10_000);
         assert!(ok && text.starts_with("taken") && text.contains("follow in the next message"));
         let name = extra.unwrap()["shots"][0].as_str().unwrap().to_string();
-        assert!(shots::data_url("agent-test", &name).is_some());
+        assert!(shots::data_url(std::path::Path::new(""), "agent-test", &name).is_some());
         assert!(!text.contains("cG5n"), "the picture's bytes are not in the tool message");
-        shots::delete_chat("agent-test");
+        shots::delete_chat(std::path::Path::new(""), "agent-test");
         // a model that cannot read pictures is told to use text, and nothing is kept
-        let (_, text, extra) = mcp_result(o, "agent-test", false, 10_000);
+        let (_, text, extra) = mcp_result(o, "", "agent-test", false, 10_000);
         assert!(text.contains("cannot read images") && extra.is_none());
     }
 }
@@ -2223,5 +2436,23 @@ mod working_tests {
         assert!(tools::is_builtin("screenshot") && !tools::needs_approval("screenshot") && plan_mode_allows("screenshot", &HashSet::new()));
         assert!(plan_mode_allows("ask_user", &HashSet::new()));
         assert!(!crate::batch::is_parallel_read("ask_user"), "it waits for a person: nothing runs beside it");
+    }
+
+    #[test]
+    fn a_picture_saved_by_the_browser_server_is_explained_not_hunted_for() {
+        let said = "### Result\n- [Screenshot of viewport](./shot1.png)\n### Ran Playwright code";
+        let with_vision = saved_picture_note(said, true, true).unwrap();
+        assert!(with_vision.contains("without a filename") && with_vision.contains("do not search for it"), "{with_vision}");
+        let without = saved_picture_note(said, true, false).unwrap();
+        assert!(without.contains("browser_snapshot") && !without.contains("without a filename"), "{without}");
+        // a picture that came back with the result, or no picture at all: nothing to say
+        assert_eq!(saved_picture_note(said, false, true), None);
+        let here = "### Result\n- [Screenshot of viewport](./.harness/browser/shot1.png)";
+        assert!(
+            saved_picture_note(here, true, true).unwrap().contains("read_file")
+                && saved_picture_note(here, true, true).unwrap().contains(".harness/browser/shot1.png")
+        );
+        assert_eq!(saved_picture_note("### Page\n- Title: x", true, true), None);
+        assert_eq!(saved_picture_note("see [the docs](./readme.md)", true, true), None);
     }
 }

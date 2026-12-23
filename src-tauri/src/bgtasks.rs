@@ -213,14 +213,15 @@ pub fn start(ws: &Path, chat: &str, command: &str, policy: &crate::sandbox::Poli
         *t.end.lk() = Some(End { code: st.ok().and_then(|s| s.code()), stopped: t.stop_asked.load(Ordering::SeqCst), secs: t.started.elapsed().as_secs_f64() });
         crate::log::write("info", "agent", &format!("background task {} ended: {}", t.id, t.status_line()), None, None);
         // a run going on in this chat reads it before its next step; otherwise the app picks it up (bg_take)
-        if let Some(app) = APP.get() {
+        // not when the model stopped it itself: it knows, and the note would cost another turn
+        if let Some(app) = APP.get().filter(|_| !t.delivered.load(Ordering::SeqCst)) {
             crate::agent::offer_note(app, &t.chat, &t.id, t.note());
         }
         emit(&t.chat, &t.id, "done");
     });
     emit(chat, &id, "running");
     Ok(format!(
-        "Started background task {id}: `{command}`. It keeps running; you will be given its result automatically when it ends, so do not poll it. Meanwhile continue with other work, or end your turn. task_output {id} shows its output so far; task_stop {id} stops it."
+        "Started background task {id}: `{command}`. It keeps running; you will be given its result automatically when it ends, so do not poll it. Meanwhile continue with other work, or end your turn. task_output {id} shows its output so far; task_stop {id} stops it. If it is a server, it needs a moment to start: before you open its address, wait until it answers, with one command that tries every second for up to 30 seconds."
     ))
 }
 
@@ -240,6 +241,17 @@ pub fn stop(id: &str) -> Result<String, String> {
     t.stop_asked.store(true, Ordering::SeqCst);
     kill_tree(t.pid);
     Ok(format!("Stopping {}: `{}`. Its result follows when it has ended.", t.id, t.command))
+}
+
+/// The `task_stop` tool: the model asked, so the result is not sent back to it (nor does it start a new turn).
+pub fn stop_by_model(id: &str) -> Result<String, String> {
+    let t = find(id).ok_or_else(|| format!("no background task '{id}'"))?;
+    if t.end.lk().is_some() {
+        return stop(id);
+    }
+    t.delivered.store(true, Ordering::SeqCst);
+    stop(id)?;
+    Ok(format!("Stopped {}: `{}`.", t.id, t.command))
 }
 
 pub fn mark_delivered(id: &str) {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { defaultInstall, jobPercent, visibleSizes } from "../PolyStorePanel";
+import { defaultInstall, jobPercent, stoppedWithoutEngine, visibleSizes } from "../PolyStorePanel";
 import { polyRamWanted, polyRamWarning } from "../memfit";
 import type { PolyFamily } from "../api";
 
@@ -46,5 +46,14 @@ describe("PolyStrata models", () => {
     // unknown memory: no guess
     expect(polyRamWanted(22 * GiB, null, null)).toBeNull();
     expect(polyRamWanted(22 * GiB, null, { ...mem, vram_total: 0 })).toBeNull();
+  });
+
+  it("offers the engine fix only when setup stopped for want of an engine", () => {
+    const failed = { running: false, result: "failed" };
+    expect(stoppedWithoutEngine({ ...failed, error: "no ready-made AMD engine for this PolyStrata version" })).toBe(true);
+    expect(stoppedWithoutEngine({ ...failed, error: "setup stopped", last_lines: ["[!] no engine from the update feed: {"] })).toBe(true);
+    expect(stoppedWithoutEngine({ ...failed, error: "not enough disk space" })).toBe(false);
+    expect(stoppedWithoutEngine({ running: true, result: "running", last_lines: ["no engine from the update feed"] })).toBe(false);
+    expect(stoppedWithoutEngine(null)).toBe(false);
   });
 });
